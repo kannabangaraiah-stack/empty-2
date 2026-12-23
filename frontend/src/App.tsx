@@ -1,13 +1,13 @@
 import {
-  AudioLines, Captions, CircleDashed, Download, Film, FolderOpen, Frame, Gauge, Image, Mic, MousePointerClick,
-  Music, Play, Redo2, SlidersHorizontal, Sparkles, Type, Undo2, type LucideIcon,
+  AudioLines, Captions, CircleAlert, CircleCheck, CircleDashed, Film, Image, LoaderCircle, Mic, MousePointerClick,
+  Music, SlidersHorizontal, Sparkles, Type, type LucideIcon,
 } from "lucide-react";
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
+import { onShortcut, shortcutFor } from "./actions";
+import { api } from "./api";
+import { Dialogs } from "./Dialogs";
+import { reopenAfterRefresh, useEditor, type State } from "./store";
 import { ToolButton } from "./ToolButton";
-
-const NEXT_STEP = "Not working yet. Comes next in Round 0.";
-const LATER = "Not working yet. Arrives in a later round.";
-const ROUND_1 = "Not working yet. Arrives in Round 1.";
 
 const TABS: { name: string; icon: LucideIcon; later?: string }[] = [
   { name: "Media", icon: Image },
@@ -16,24 +16,41 @@ const TABS: { name: string; icon: LucideIcon; later?: string }[] = [
   { name: "Sounds", icon: Music, later: "Music and sound effects arrive in a later round." },
 ];
 
-const TRACKS: { name: string; kind: string; icon: LucideIcon; note?: string }[] = [
-  { name: "Captions", kind: "captions", icon: Captions, note: "Captions arrive in Round 3" },
-  ...[1, 2, 3].map((n) => ({ name: `Video ${n}`, kind: "video", icon: Film })),
-  ...[1, 2, 3].map((n) => ({ name: `Voice ${n}`, kind: "voice", icon: Mic })),
-  ...[1, 2, 3].map((n) => ({ name: `Audio ${n}`, kind: "audio", icon: AudioLines })),
+type Track = { id: string; kind: string; name: string };
+const numbered = (kind: string, name: string): Track[] => [1, 2, 3].map((n) => ({ id: `${kind}-${n}`, kind, name: `${name} ${n}` }));
+
+/** Shown before a project is open. A project brings its own tracks. */
+const EMPTY_TRACKS: Track[] = [
+  { id: "captions", kind: "captions", name: "Captions" },
+  ...numbered("video", "Video"), ...numbered("voice", "Voice"), ...numbered("audio", "Audio"),
 ];
+const TRACK_ICONS: Record<string, LucideIcon> = { captions: Captions, video: Film, voice: Mic, audio: AudioLines };
 
 export function App() {
-  const [guides, setGuides] = useState(false);
+  const state = useEditor();
+  const { project, safeZone } = state;
+
+  useEffect(() => {
+    void reopenAfterRefresh();
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
+  useEffect(() => { document.title = project ? `${project.name} - my-editor` : "my-editor"; }, [project]);
+
   return (
     <div className="app">
       <header className="topbar">
         <h1>my-editor</h1>
-        <span className="project">No project open</span>
-        <ToolButton icon={Undo2} label="Undo" tip="Take back your last change." shortcut="Ctrl + Z" notYet={NEXT_STEP} />
-        <ToolButton icon={Redo2} label="Redo" tip="Bring back what you undid." shortcut="Ctrl + Shift + Z" notYet={NEXT_STEP} />
-        <span className="save"><CircleDashed size={16} aria-hidden /> Nothing to save yet</span>
-        <ToolButton icon={Download} label="Export" tip="Make the finished video file." shortcut="Ctrl + E" notYet={LATER} />
+        <ToolButton name="project.new" />
+        <ToolButton name="project.open" />
+        <ToolButton name="project.save" />
+        <span className="project" title={project?.name}>{project?.name ?? "No project open"}</span>
+        {project && <ToolButton name="project.askRename" />}
+        <span className="spacer" />
+        <SaveStatus state={state} />
+        <ToolButton name="edit.undo" />
+        <ToolButton name="edit.redo" />
+        <ToolButton name="project.export" />
       </header>
 
       <Library />
@@ -43,22 +60,17 @@ export function App() {
         <div className="stage">
           <div className="phone">
             <span className="phone-empty">Your video will show here</span>
-            {guides && <div className="safe"><span>Keep words and faces inside</span></div>}
+            {safeZone && <div className="safe"><span>Keep words and faces inside</span></div>}
           </div>
+          {!project && <Welcome />}
         </div>
         <div className="controls">
-          <ToolButton icon={Play} label="Play" tip="Play or pause the preview." shortcut="Space" notYet={ROUND_1} />
+          <ToolButton name="playback.toggle" />
           <span className="time">
             <span className="sr">Current time </span>0:00.0<span aria-hidden> / </span><span className="sr"> of total time </span>0:00.0
           </span>
-          <ToolButton
-            icon={Frame} label="Safe zone" pressed={guides} onClick={() => setGuides(!guides)}
-            tip="Show the area that phone app buttons usually do not cover. The guide is never part of your video."
-          />
-          <ToolButton
-            icon={Gauge} label="Quality: Full" notYet={ROUND_1}
-            tip="Switch the preview between Full and Half. Half is smoother on a slower laptop."
-          />
+          <ToolButton name="view.safeZone" pressed={safeZone} />
+          <ToolButton name="view.quality" />
         </div>
       </main>
 
@@ -67,7 +79,7 @@ export function App() {
         <div className="empty">
           <SlidersHorizontal size={24} aria-hidden />
           <p>Nothing is selected</p>
-          <p className="hint">When you click a clip in the timeline, its size, speed and volume will show here.</p>
+          <p className="hint">Once you can add clips (Round 1), click one to see its settings here.</p>
         </div>
       </aside>
 
@@ -75,22 +87,68 @@ export function App() {
         <h2 id="timeline-title">Timeline</h2>
         <div className="tracks" tabIndex={0} role="group" aria-label="Timeline tracks">
           <ul>
-            {TRACKS.map(({ name, kind, icon: Icon, note }) => (
-              <li key={name} className={`track ${kind}`}>
-                <span className="track-name"><Icon size={14} aria-hidden /> {name}</span>
-                <span className="lane">{note}</span>
-              </li>
-            ))}
+            {(project?.tracks ?? EMPTY_TRACKS).map(({ id, name, kind }) => {
+              const Icon = TRACK_ICONS[kind];
+              return (
+                <li key={id} className={`track ${kind}`}>
+                  <span className="track-name"><Icon size={14} aria-hidden /> {name}</span>
+                  <span className="lane">{kind === "captions" && "Captions arrive in Round 3"}</span>
+                </li>
+              );
+            })}
           </ul>
         </div>
       </section>
 
-      <footer className="status">
-        <MousePointerClick size={16} aria-hidden />
-        <span>Selected: nothing</span>
-        <span>Rough screen: only the library tabs and Safe zone work so far.</span>
-      </footer>
+      <StatusLine state={state} />
+      <Dialogs />
     </div>
+  );
+}
+
+function Welcome() {
+  const [noFfmpeg, setNoFfmpeg] = useState(false);
+  useEffect(() => { api.health().then((h) => setNoFfmpeg(!h.ffmpeg), () => {}); }, []);
+  return (
+    <div className="welcome">
+      <h3>Start here</h3>
+      <p>A project keeps your editing steps. Your original videos are never changed.</p>
+      <div className="welcome-buttons">
+        <ToolButton name="project.new" primary />
+        <ToolButton name="project.open" />
+      </div>
+      {noFfmpeg && (
+        <p className="hint">FFmpeg, the free video tool, was not found. You can use this round without it. The Handbook shows how to install it.</p>
+      )}
+    </div>
+  );
+}
+
+function SaveStatus({ state: { save, savedAt } }: { state: State }) {
+  const time = savedAt && new Date(savedAt).toLocaleTimeString(undefined, { timeStyle: "short" });
+  const [Icon, text] = ({
+    none: [CircleDashed, "Nothing to save yet"],
+    unsaved: [CircleDashed, "Not saved yet"],
+    saving: [LoaderCircle, "Saving"],
+    saved: [CircleCheck, `Saved ${time}`],
+    failed: [CircleAlert, "Not saved, trying again"],
+    conflict: [CircleAlert, "Not saved: two versions"],
+  } as const)[save];
+  return <span className={`save ${save}`} data-testid="save-status"><Icon size={16} aria-hidden /> {text}</span>;
+}
+
+function StatusLine({ state: { project, message } }: { state: State }) {
+  const next = project
+    ? `Next: rename your project (${shortcutFor("project.askRename")}). Adding videos arrives in Round 1.`
+    : `Next: make a project (${shortcutFor("project.new")}) or open one (${shortcutFor("project.open")}).`;
+  return (
+    <footer className="status">
+      <MousePointerClick size={16} aria-hidden />
+      <span>Selected: nothing</span>
+      <span>{next}</span>
+      <span role="status" className={"message" + (message?.problem ? " problem" : "")}>{message?.text}</span>
+      <ToolButton name="help.handbook" />
+    </footer>
   );
 }
 
@@ -128,10 +186,7 @@ function Library() {
         ) : (
           <>
             <p>Drag files here or click Import</p>
-            <ToolButton
-              icon={FolderOpen} label="Import" primary shortcut="Ctrl + I" notYet={ROUND_1}
-              tip="Choose videos, photos or sounds from your laptop. Your originals are never changed."
-            />
+            <ToolButton name="media.import" />
             <p className="hint">Importing arrives in Round 1</p>
           </>
         )}

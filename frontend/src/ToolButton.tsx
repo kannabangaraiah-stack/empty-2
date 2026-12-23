@@ -1,20 +1,11 @@
-import type { LucideIcon } from "lucide-react";
 import { useId, useState } from "react";
+import { action, run, type ActionName } from "./actions";
+import { useEditor } from "./store";
 
-interface Props {
-  icon: LucideIcon;
-  label: string;
-  tip: string;
-  shortcut?: string;
-  /** Set this while the feature is not built. The button is greyed out and says why. */
-  notYet?: string;
-  pressed?: boolean;
-  primary?: boolean;
-  onClick?: () => void;
-}
-
-/** Every button in the app: an icon, a visible word, and an explanation on hover or keyboard focus. */
-export function ToolButton({ icon: Icon, label, tip, shortcut, notYet, pressed, primary, onClick }: Props) {
+/** A button for one named action: an icon, a visible word, and an explanation on hover or keyboard focus. */
+export function ToolButton({ name, primary, pressed }: { name: ActionName; primary?: boolean; pressed?: boolean }) {
+  const { icon: Icon, label, tip, shortcuts, blocked } = action(name);
+  const reason = blocked?.(useEditor()) ?? null;
   const tipId = useId();
   const [at, setAt] = useState<{ x: number; y: number; above: boolean } | null>(null);
 
@@ -33,13 +24,13 @@ export function ToolButton({ icon: Icon, label, tip, shortcut, notYet, pressed, 
         type="button"
         className={"tool" + (primary ? " primary" : "")}
         // aria-disabled (not disabled) so the explanation can still be reached by mouse and keyboard.
-        aria-disabled={notYet ? true : undefined}
+        aria-disabled={reason ? true : undefined}
         aria-pressed={pressed}
         aria-describedby={at ? tipId : undefined}
-        onClick={notYet ? undefined : onClick}
+        onClick={() => { hide(); void run(name); }}
         onMouseEnter={(e) => show(e.currentTarget)}
         onMouseLeave={hide}
-        onFocus={(e) => show(e.currentTarget)}
+        onFocus={(e) => e.currentTarget.matches(":focus-visible") && show(e.currentTarget)}
         onBlur={hide}
         onKeyDown={(e) => e.key === "Escape" && hide()}
       >
@@ -49,8 +40,8 @@ export function ToolButton({ icon: Icon, label, tip, shortcut, notYet, pressed, 
       {at && (
         <span id={tipId} role="tooltip" className={"tip" + (at.above ? " above" : "")} style={{ left: at.x, top: at.y }}>
           <span>{tip}</span>
-          {shortcut && <span>Shortcut: {shortcut}</span>}
-          {notYet && <span className="tip-later">{notYet}</span>}
+          {shortcuts && <span>Shortcut: {shortcuts.join(" or ")}</span>}
+          {reason && <span className="tip-later">{reason}</span>}
         </span>
       )}
     </>
