@@ -29,6 +29,7 @@ mimetypes.add_type("text/css", ".css")
 
 class NewProject(BaseModel):
     name: str
+    allowSameName: bool = False
 
 
 class SaveProject(BaseModel):
@@ -41,7 +42,11 @@ class SaveProject(BaseModel):
 def refusal(request: Request) -> str | None:
     """Other websites open in the same browser must not be able to talk to the editor."""
     host = request.headers.get("host", "")
-    if urlsplit(f"//{host}").hostname not in ("127.0.0.1", "localhost"):
+    try:
+        name = urlsplit(f"//{host}").hostname
+    except ValueError:
+        name = None
+    if name not in ("127.0.0.1", "localhost"):
         return "This server only answers on this computer."
     origin = request.headers.get("origin")
     if origin is not None and origin != f"http://{host}":
@@ -95,7 +100,7 @@ def create_app(root: Path) -> FastAPI:
 
     @app.post("/api/projects", status_code=201)
     def create_project(body: NewProject):
-        return store.create(body.name)
+        return store.create(body.name, body.allowSameName)
 
     @app.get("/api/projects/{folder}")
     def open_project(folder: str):

@@ -33,7 +33,7 @@ const at = (folder: string) => `/api/projects/${encodeURIComponent(folder)}`;
 export const api = {
   health: () => call<Health>("GET", "/api/health"),
   list: () => call<ProjectSummary[]>("GET", "/api/projects"),
-  create: (name: string) => call<OpenedProject>("POST", "/api/projects", { name }),
+  create: (name: string, allowSameName = false) => call<OpenedProject>("POST", "/api/projects", { name, allowSameName }),
   open: (folder: string) => call<OpenedProject>("GET", at(folder)),
   save: (folder: string, body: { project: Project; baseRevision: number; window: string; overwrite: boolean }) =>
     call<{ revision: number; savedAt: string }>("PUT", at(folder), body),

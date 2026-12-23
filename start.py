@@ -3,7 +3,10 @@
 Uses only what comes with Python, because it runs before anything else is installed.
 """
 
+from __future__ import annotations  # Lets very old Pythons reach the "too old" message.
+
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -22,6 +25,7 @@ VENV = HERE / ".venv"
 VENV_PYTHON = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 STAMPS = HERE / ".venv" / "my-editor-prepared.json"
 PORTS = range(8765, 8775)
+STARTING_PORT = 8764  # Held while starting, so that two starts cannot trip over each other.
 
 INSTALL = {  # tool: (Windows command, web page)
     "Python": ("winget install -e --id Python.Python.3.14", "https://www.python.org/downloads/"),
@@ -99,7 +103,7 @@ def fingerprint(paths: list[Path]) -> str:
 
 
 def prepare() -> None:
-    npm = shutil.which("npm")
+    node, npm = shutil.which("node"), shutil.which("npm")
     requirements = HERE / "backend" / "requirements.txt"
     try:
         done = json.loads(STAMPS.read_text())
@@ -134,7 +138,9 @@ def prepare() -> None:
     sources = [FRONTEND / name for name in ("src", "index.html", "package-lock.json", "vite.config.ts", "tsconfig.json")]
     step(
         "screen", "\nPreparing the screen...", fingerprint(sources), FRONTEND / "dist" / "index.html",
-        [[npm, "run", "--silent", "build"]], FRONTEND,
+        # Run directly instead of through npm, whose Windows helpers fail if the folder's path contains "&".
+        [[node, "node_modules/typescript/bin/tsc", "--noEmit"], [node, "node_modules/vite/bin/vite.js", "build", "--logLevel", "warn"]],
+        FRONTEND,
     )
 
 
@@ -143,7 +149,7 @@ def is_my_editor(port: int) -> bool:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=2) as reply:
             return json.load(reply).get("app") == "my-editor"
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return False
 
 
@@ -193,6 +199,15 @@ def main() -> None:
             open_browser(address)
         return
 
+    if port != PORTS[0]:
+        print(f"\nAnother program is using my-editor's usual address, so this time it will be {address}")
+
+    starting = socket.socket()
+    try:
+        starting.bind(("127.0.0.1", STARTING_PORT))
+    except OSError:
+        raise CannotStart("It is already getting ready in another window. Wait for that one, and close this window.") from None
+
     prepare()
     server = subprocess.Popen([VENV_PYTHON, "-m", "backend.server", "--port", str(port)], cwd=HERE)
     try:
@@ -205,11 +220,13 @@ def main() -> None:
         else:
             raise CannotStart("The editor's helper program took too long to start.")
         print(f"\nmy-editor is running at {address}")
+        starting.close()
         print("Only this computer can reach it.")
         print("Keep this window open while you edit. To stop the editor, close this window.\n")
         if show:
             open_browser(address)
-        server.wait()
+        if server.wait() != 0:
+            raise CannotStart("The editor's helper program stopped unexpectedly. The lines above say why.\nStart it again to carry on.")
     finally:
         if server.poll() is None:
             server.terminate()

@@ -1,8 +1,11 @@
 import {
-  BookOpen, Download, FilePlus2, FolderOpen, Frame, Gauge, ImagePlus, Pencil, Play, Redo2, Save, Undo2, type LucideIcon,
+  BookOpen, Check, Download, FilePlus2, FolderOpen, Frame, Gauge, ImagePlus, Pencil, Play, Redo2, Save, Undo2, X, type LucideIcon,
 } from "lucide-react";
 import { cleanName, MAX_NAME } from "./project";
-import { edit, getState, redo, save, say, set, undo, type State } from "./store";
+import {
+  closeProject, createProject, edit, getState, nameIsTaken, openProject, redo, save, saveAsNew, say, set, settleConflict, undo,
+  type State,
+} from "./store";
 
 /**
  * Every single thing the editor can do is listed here, by name.
@@ -34,8 +37,16 @@ export const ACTIONS = define({
     label: "Open", tip: "Open a project you saved earlier.", icon: FolderOpen, shortcuts: ["Ctrl + O"],
     run: () => set({ dialog: "open" }),
   },
+  "project.create": {
+    label: "Create project", tip: "Make a new project with the given name.", icon: FilePlus2,
+    run: (name = "") => createProject(name),
+  },
+  "project.openFolder": {
+    label: "Open project", tip: "Open the project in the given folder.", icon: FolderOpen,
+    run: (folder = "") => openProject(folder),
+  },
   "project.save": {
-    label: "Save", tip: "Save now. Changes also save by themselves after a second.", icon: Save, shortcuts: ["Ctrl + S"],
+    label: "Save", tip: "Save now. Changes also save by themselves.", icon: Save, shortcuts: ["Ctrl + S"],
     blocked: needsProject,
     run: async () => { if (await save()) say("Everything is saved."); },
   },
@@ -47,11 +58,31 @@ export const ACTIONS = define({
   "project.rename": {
     label: "Rename to", tip: "Change this project's name to the given one.", icon: Pencil,
     blocked: needsProject,
-    run: (input = "") => {
+    run: async (input = "") => {
       const name = cleanName(input);
       if (!name) throw new Error(`Please type a name of 1 to ${MAX_NAME} characters.`);
+      if (await nameIsTaken(name)) throw new Error(`You already have a project called ${name}. Please choose another name.`);
       edit((project) => (project.name === name ? project : { ...project, name }));
+      say(`Renamed to ${name}.`);
     },
+  },
+  "project.keepMine": {
+    label: "Keep this window's version", tip: "Save this window's version over the other one.", icon: Check,
+    run: () => settleConflict("mine"),
+  },
+  "project.useOther": {
+    label: "Use the other version", tip: "Drop this window's changes and show the other version.", icon: FolderOpen,
+    run: () => settleConflict("other"),
+  },
+  "project.saveAsNew": {
+    label: "Save as a new project", tip: "Make a new project folder with everything you see now.", icon: Save,
+    blocked: needsProject,
+    run: saveAsNew,
+  },
+  "project.close": {
+    label: "Close project", tip: "Stop working on this project without saving the latest changes.", icon: X,
+    blocked: needsProject,
+    run: closeProject,
   },
   "edit.undo": {
     label: "Undo", tip: "Take back your last change.", icon: Undo2, shortcuts: ["Ctrl + Z"],
@@ -100,8 +131,8 @@ function matches(shortcut: string, e: KeyboardEvent) {
   const parts = shortcut.split(" + ");
   const key = parts.pop()!;
   const pressed = e.key === " " ? "Space" : e.key.length === 1 ? e.key.toUpperCase() : e.key;
-  // e.code covers keyboards where Alt changes the letter that is typed.
-  return (pressed === key || e.code === `Key${key}`)
+  // On some keyboards Alt changes the letter that is typed, so look at the physical key.
+  return (pressed === key || (e.altKey && e.code === `Key${key}`))
     && parts.includes("Ctrl") === (e.ctrlKey || e.metaKey)
     && parts.includes("Shift") === e.shiftKey
     && parts.includes("Alt") === e.altKey;
@@ -116,5 +147,5 @@ export function onShortcut(e: KeyboardEvent) {
   if (typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) return;
   if (e.key === " " && target.closest("button")) return; // Space presses the focused button.
   e.preventDefault(); // Otherwise the browser does its own thing, such as "save web page".
-  if (!e.repeat && !getState().dialog) void run(name);
+  if (!e.repeat && !getState().dialog && !getState().question) void run(name);
 }

@@ -1,6 +1,6 @@
-import { writeFileSync } from "node:fs";
+import { cpSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { button, create, expect, open, projectName, rename, saveStatus, test } from "./editor";
+import { blockSaves, button, create, expect, open, projectName, rename, saveStatus, test } from "./editor";
 
 test("make, rename, save, close and reopen a project with the mouse", async ({ editor, server, context }) => {
   await button(editor, "New").first().click();
@@ -61,7 +61,7 @@ test("refreshing keeps the project open", async ({ editor }) => {
 
 test("browser crash before saving: the change comes back", async ({ editor, server, context }) => {
   await create(editor, "Crash");
-  await editor.route("**/api/projects/**", (r) => (r.request().method() === "PUT" ? new Promise(() => {}) : r.continue()));
+  await blockSaves(editor);
   await rename(editor, "Not yet saved");
   expect(server.read("Crash").name).toBe("Crash");
   await editor.close({ runBeforeUnload: false });
@@ -152,4 +152,127 @@ test("100 random actions keep the screen and the file in step", async ({ editor,
   await editor.keyboard.press("Control+s");
   await expect(saveStatus(editor)).toContainText("Saved");
   expect(server.read("Bot").name).toBe(now);
+});
+
+test("rescued changes go to the original, not to a backup copy", async ({ editor, server, context }) => {
+  await create(editor, "Original");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  cpSync(path.join(server.projects, "Original"), path.join(server.projects, "Backup copy"), { recursive: true });
+  await blockSaves(editor);
+  await rename(editor, "Rescued");
+  await editor.close({ runBeforeUnload: false });
+  const again = await context.newPage();
+  await again.goto(server.url);
+  await open(again, "Backup copy");
+  await expect(saveStatus(again)).toContainText("Saved");
+  await expect(projectName(again)).toHaveText("Original");
+  await again.keyboard.press("Control+o");
+  await again.getByRole("dialog").getByRole("button", { name: "Original" }).filter({ hasNotText: "Backup copy" }).click();
+  await expect(projectName(again)).toHaveText("Rescued");
+  await expect(saveStatus(again)).toContainText("Saved");
+  expect(server.read("Original").name).toBe("Rescued");
+  expect(server.read("Backup copy").name).toBe("Original");
+});
+
+test("an unanswered 'two versions' question survives the window closing", async ({ editor, server, context }) => {
+  await create(editor, "Pair");
+  const two = await context.newPage();
+  await two.goto(server.url);
+  await open(two, "Pair");
+  await expect(projectName(two)).toHaveText("Pair");
+  await rename(editor, "One");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  await rename(two, "Two");
+  await button(two, "Decide later").click();
+  await rename(editor, "One again");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  await two.close({ runBeforeUnload: false });
+  const three = await context.newPage();
+  await three.goto(server.url);
+  await open(three, "One again");
+  await expect(three.getByRole("dialog")).toContainText("changed in another window");
+  await expect(projectName(three)).toHaveText("Two");
+  await button(three, "Keep this window's version").click();
+  await expect(saveStatus(three)).toContainText("Saved");
+  expect(server.read("Pair").name).toBe("Two");
+});
+
+test("a question never replaces a dialog being typed in", async ({ editor, server, context }) => {
+  await create(editor, "Typing");
+  const two = await context.newPage();
+  await two.goto(server.url);
+  await open(two, "Typing");
+  await expect(projectName(two)).toHaveText("Typing");
+  await rename(editor, "Changed");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  await two.route("**/api/projects/**", async (r) => { if (r.request().method() === "PUT") await new Promise((d) => setTimeout(d, 800)); await r.continue(); });
+  await rename(two, "Mine");
+  await two.keyboard.press("Alt+n");
+  await two.getByLabel("Project name").fill("Half typed");
+  await expect(saveStatus(two)).toContainText("two versions");
+  await expect(two.getByLabel("Project name")).toHaveValue("Half typed");
+  await two.keyboard.press("Escape");
+  await expect(two.getByRole("dialog")).toContainText("changed in another window");
+});
+
+test("refreshing during a save does not invent a second window", async ({ editor, server }) => {
+  await create(editor, "Refresh");
+  // The save reaches the file, but its reply never gets back.
+  await editor.route("**/api/projects/**", async (r) => { if (r.request().method() === "PUT") await r.fetch(); else await r.continue(); });
+  await rename(editor, "First edit");
+  await expect.poll(() => server.read("Refresh").name).toBe("First edit");
+  await rename(editor, "Second edit");
+  await editor.unrouteAll({ behavior: "ignoreErrors" });
+  editor.on("dialog", (d) => d.accept());
+  await editor.reload();
+  await expect(projectName(editor)).toHaveText("Second edit");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  await expect(editor.getByRole("dialog")).toHaveCount(0);
+  expect(server.read("Refresh").name).toBe("Second edit");
+});
+
+test("folder renamed while open: save as a new project", async ({ editor, server, allowErrors }) => {
+  allowErrors.value = true;
+  await create(editor, "Moved");
+  renameSync(path.join(server.projects, "Moved"), path.join(server.projects, "Elsewhere"));
+  await rename(editor, "Kept");
+  await expect(editor.getByRole("dialog")).toContainText("cannot be found");
+  await button(editor, "Save as a new project").click();
+  await expect(saveStatus(editor)).toContainText("Saved");
+  expect(server.read("Kept").name).toBe("Kept");
+  await editor.keyboard.press("Control+z");
+  await expect(projectName(editor)).toHaveText("Moved");
+  await expect(saveStatus(editor)).toContainText("Saved");
+  expect(server.read("Kept").name).toBe("Moved");
+});
+
+test("folder renamed while open: close, then changes return with the folder", async ({ editor, server, allowErrors, context }) => {
+  allowErrors.value = true;
+  await create(editor, "Moved");
+  renameSync(path.join(server.projects, "Moved"), path.join(server.projects, "Elsewhere"));
+  await rename(editor, "Kept");
+  await button(editor, "Close project").click();
+  await expect(projectName(editor)).toHaveText("No project open");
+  await editor.close();
+  const again = await context.newPage();
+  await again.goto(server.url);
+  await open(again, "Moved");
+  await expect(projectName(again)).toHaveText("Kept");
+  await expect(saveStatus(again)).toContainText("Saved");
+  expect(server.read("Elsewhere").name).toBe("Kept");
+});
+
+test("two projects cannot get the same name by accident", async ({ editor, allowErrors }) => {
+  allowErrors.value = true; // The browser logs the server's refusal, which is what we want here.
+  await create(editor, "Goa trip");
+  await create(editor, "Other");
+  await editor.keyboard.press("F2");
+  await editor.getByLabel("New name").fill("goa trip");
+  await editor.keyboard.press("Enter");
+  await expect(editor.getByRole("alert")).toContainText("already have a project");
+  await editor.keyboard.press("Escape");
+  await editor.keyboard.press("Alt+n");
+  await editor.getByLabel("Project name").fill("Goa trip");
+  await editor.keyboard.press("Enter");
+  await expect(editor.getByRole("alert")).toContainText("already have a project");
 });

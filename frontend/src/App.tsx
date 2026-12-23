@@ -3,11 +3,13 @@ import {
   Music, SlidersHorizontal, Sparkles, Type, type LucideIcon,
 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import { shortcutFor } from "./actions";
 import { api } from "./api";
 import { Dialogs } from "./Dialogs";
 import { useEditor, type State } from "./store";
 import { ToolButton } from "./ToolButton";
+import { useTooltip } from "./tooltip";
 
 const TABS: { name: string; icon: LucideIcon; later?: string }[] = [
   { name: "Media", icon: Image },
@@ -128,20 +130,23 @@ function SaveStatus({ state: { save, savedAt } }: { state: State }) {
     saved: [CircleCheck, `Saved ${time}`],
     failed: [CircleAlert, "Not saved, trying again"],
     conflict: [CircleAlert, "Not saved: two versions"],
+    missing: [CircleAlert, "Not saved: folder missing"],
   } as const)[save];
   return <span className={`save ${save}`} data-testid="save-status"><Icon size={16} aria-hidden /> {text}</span>;
 }
 
 function StatusLine({ state: { project, message } }: { state: State }) {
   const next = project
-    ? `Next: rename your project (${shortcutFor("project.askRename")}). Adding videos arrives in Round 1.`
+    ? `Next: add videos (${shortcutFor("media.import")}), which arrives in Round 1. You can rename with ${shortcutFor("project.askRename")}.`
     : `Next: make a project (${shortcutFor("project.new")}) or open one (${shortcutFor("project.open")}).`;
   return (
     <footer className="status">
       <MousePointerClick size={16} aria-hidden />
       <span>Selected: nothing</span>
       <span>{next}</span>
-      <span role="status" className={"message" + (message?.problem ? " problem" : "")}>{message?.text}</span>
+      <span role="status" className={"message" + (message?.problem ? " problem" : "")}>
+        <span key={message?.number}>{message?.text}</span>
+      </span>
       <ToolButton name="help.handbook" />
     </footer>
   );
@@ -157,23 +162,14 @@ function Library() {
     e.preventDefault();
     const next = (active + step + TABS.length) % TABS.length;
     setActive(next);
-    (e.currentTarget.children[next] as HTMLElement).focus();
+    e.currentTarget.querySelectorAll<HTMLElement>("[role=tab]")[next].focus();
   };
 
   return (
     <section className="panel library" aria-labelledby="library-title">
       <h2 id="library-title">Library</h2>
       <div role="tablist" aria-labelledby="library-title" className="tabs" onKeyDown={onKey}>
-        {TABS.map(({ name, icon: Icon }, i) => (
-          <button
-            key={name} type="button" role="tab" id={`tab-${name}`} title={`Show ${name}. Move between tabs with the left and right arrow keys.`}
-            aria-selected={i === active} aria-controls="library-content" tabIndex={i === active ? 0 : -1}
-            onClick={() => setActive(i)}
-          >
-            <Icon size={16} aria-hidden />
-            <span>{name}</span>
-          </button>
-        ))}
+        {TABS.map((t, i) => <TabButton key={t.name} name={t.name} icon={t.icon} selected={i === active} select={() => setActive(i)} />)}
       </div>
       <div role="tabpanel" id="library-content" aria-labelledby={`tab-${tab.name}`} className="empty">
         {tab.later ? (
@@ -187,5 +183,19 @@ function Library() {
         )}
       </div>
     </section>
+  );
+}
+
+function TabButton({ name, icon: Icon, selected, select }: { name: string; icon: LucideIcon; selected: boolean; select: () => void }) {
+  const { props, tip } = useTooltip(<><span>Show {name}.</span><span>Shortcut: left and right arrow keys, once a tab is chosen</span></>);
+  return (
+    <>
+      <button type="button" role="tab" id={`tab-${name}`} aria-selected={selected} aria-controls="library-content"
+        tabIndex={selected ? 0 : -1} onClick={select} {...props}>
+        <Icon size={16} aria-hidden />
+        <span>{name}</span>
+      </button>
+      {createPortal(tip, document.body)}
+    </>
   );
 }

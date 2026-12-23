@@ -39,7 +39,24 @@ def test_save_and_reopen_after_restart(store):
 
 def test_same_name_never_overwrites(store):
     assert store.create("Reel")["folder"] == "Reel"
-    assert store.create("Reel")["folder"] == "Reel (2)"
+    assert store.create("Reel", allow_same_name=True)["folder"] == "Reel (2)"
+    with pytest.raises(ProjectError, match="already have"):
+        store.create("reel")
+
+
+def test_failed_create_leaves_nothing_behind(store, monkeypatch):
+    monkeypatch.setattr(projects.os, "fsync", lambda _: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        store.create("Full")
+    assert not list(store.root.iterdir())
+
+
+def test_open_clears_unfinished_writes(store):
+    store.create("Tidy")
+    leftover = store.root / "Tidy" / "project.json.abc.tmp"
+    leftover.write_text("{")
+    store.open("Tidy")
+    assert not leftover.exists()
 
 
 @pytest.mark.parametrize("name,folder", [
@@ -117,7 +134,8 @@ def test_repeating_a_save_whose_reply_was_lost_is_fine(store):
     made = store.create("Lost")
     rename(store, made, "New", window="a")
     assert rename(store, made, "New", window="b")["revision"] == 2  # same content: nothing to do
-    assert rename(store, made, "Newer", window="a")["revision"] == 3
+    again = ProjectStore(store.root)  # even if the server restarted in between
+    assert rename(again, made, "Newer", window="a")["revision"] == 3
 
 
 def test_newer_format_is_never_touched(store):

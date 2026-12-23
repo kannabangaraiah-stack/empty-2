@@ -83,6 +83,7 @@ class Project(_Part):
     createdAt: str
     savedAt: str
     revision: int = Field(ge=1)
+    savedBy: str = ""  # The browser window that saved last. Lets it repeat a save whose reply got lost.
     canvas: Canvas = Canvas()
     media: list[Media] = []
     tracks: list[Track]
@@ -166,8 +167,6 @@ class ProjectStore:
     def __init__(self, root: Path):
         self.root = root
         self._lock = threading.Lock()
-        # Which browser window saved each project last. Lets a window repeat a save whose reply got lost.
-        self._last_writer: dict[str, str] = {}
 
     def _folder(self, folder: str) -> Path:
         """Only ever a real folder directly inside the projects folder."""
@@ -207,8 +206,10 @@ class ProjectStore:
                 found.append({"folder": path.name, "name": path.name, "savedAt": "", "problem": problem})
         return sorted(found, key=lambda item: item["savedAt"], reverse=True)
 
-    def create(self, name: str) -> Json:
+    def create(self, name: str, allow_same_name: bool = False) -> Json:
         name = clean_name(name)
+        if not allow_same_name and any(p["name"].casefold() == name.casefold() for p in self.list()):
+            raise ProjectError(f"You already have a project called {name}. Please choose another name.")
         base = folder_name_for(name)
         self.root.mkdir(parents=True, exist_ok=True)
         for n in range(1, 1000):
@@ -221,19 +222,26 @@ class ProjectStore:
         else:
             raise ProjectError("There are too many projects with this name. Please choose another.")
         path = self.root / folder
-        for sub in SUBFOLDERS:
-            (path / sub).mkdir()
         time_now = now()
         project = Project(
             id=str(uuid4()), name=name, createdAt=time_now, savedAt=time_now, revision=1,
             tracks=[Track(**track) for track in default_tracks()],
         ).model_dump()
-        self._write(path, project)
+        try:
+            for sub in SUBFOLDERS:
+                (path / sub).mkdir()
+            self._write(path, project)
+        except OSError:
+            shutil.rmtree(path, ignore_errors=True)  # Only the folder made a moment ago, never an older one.
+            raise
         return {"folder": folder, "project": project, "usedBackup": False}
 
     def open(self, folder: str) -> Json:
         with self._lock:
-            project, used_backup = self._load(self._folder(folder))
+            path = self._folder(folder)
+            for leftover in path.glob("project*.json.*.tmp"):  # Unfinished writes from a crash.
+                leftover.unlink(missing_ok=True)
+            project, used_backup = self._load(path)
         return {"folder": folder, "project": project, "usedBackup": used_backup}
 
     def save(self, folder: str, incoming: Any, base_revision: int, window: str, overwrite: bool) -> Json:
@@ -244,13 +252,14 @@ class ProjectStore:
             current, used_backup = self._load(path)
             if incoming["id"] != current["id"]:
                 raise ProjectError("The folder now holds a different project, so nothing was saved.", 409)
-            incoming.update(createdAt=current["createdAt"], savedAt=current["savedAt"], revision=current["revision"])
+            for field in ("createdAt", "savedAt", "revision", "savedBy"):  # The server decides these.
+                incoming[field] = current[field]
             if incoming == current and not used_backup:
                 return {"revision": current["revision"], "savedAt": current["savedAt"]}
-            own_repeat = self._last_writer.get(folder) == window
+            own_repeat = current["savedBy"] == window
             if base_revision != current["revision"] and not own_repeat and not overwrite:
                 raise SaveConflict()
-            incoming.update(revision=current["revision"] + 1, savedAt=now())
+            incoming.update(revision=current["revision"] + 1, savedAt=now(), savedBy=window)
             main = path / PROJECT_FILE
             if used_backup:
                 if main.is_file():
@@ -258,7 +267,6 @@ class ProjectStore:
             else:
                 write_safely(path / BACKUP_FILE, main.read_bytes())
             self._write(path, incoming)
-            self._last_writer[folder] = window
             return {"revision": incoming["revision"], "savedAt": incoming["savedAt"]}
 
     @staticmethod

@@ -95,6 +95,18 @@ test("keyboard only: make, rename, undo, close and reopen", async ({ editor }) =
   await expect(projectName(editor)).toHaveText("Keys");
 });
 
+test("closing a dialog gives focus back without popping up an explanation", async ({ editor }) => {
+  await button(editor, "New").last().click(); // On the "Start here" card, which then disappears.
+  await editor.keyboard.type("Focus");
+  await editor.keyboard.press("Enter");
+  await expect(projectName(editor)).toHaveText("Focus");
+  await expect(button(editor, "New")).toBeFocused();
+  await editor.mouse.move(700, 300);
+  await expect(editor.getByRole("tooltip")).toHaveCount(0);
+  await editor.keyboard.press("Tab");
+  await expect(editor.getByRole("tooltip")).toHaveCount(1);
+});
+
 test("shortcuts do not interfere with typing", async ({ editor }) => {
   await editor.keyboard.press("Alt+n");
   await editor.keyboard.type("Go gg");
@@ -118,6 +130,7 @@ test("no accessibility problems on any screen", async ({ editor, server, page })
   await expect(editor.getByText("Projects are kept in")).toBeVisible();
   await noAxeProblems(editor);
   await editor.keyboard.press("Escape");
+  await editor.getByRole("tab", { name: "Media" }).hover();
   for (const tab of ["Presets", "Text", "Sounds"]) {
     await editor.getByRole("tab", { name: tab }).click();
     await noAxeProblems(editor);

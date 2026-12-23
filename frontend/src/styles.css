@@ -30,11 +30,11 @@ button { font: inherit; color: inherit; }
 h2 { font-size: 13px; font-weight: 600; padding: 8px 12px; }
 
 .topbar { grid-area: top; display: flex; align-items: center; gap: 8px; padding: 2px 6px; }
-h1 { font-size: 15px; font-weight: 700; }
+h1 { font-size: 15px; font-weight: 700; white-space: nowrap; flex: none; }
 .project { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 12px; margin-left: 4px; border-left: 1px solid var(--line); }
 .spacer { flex: 1; }
 .save { display: flex; align-items: center; gap: 6px; color: var(--muted); margin: 0 10px; white-space: nowrap; }
-.save.failed, .save.conflict, .problem { color: var(--problem); }
+.save.failed, .save.conflict, .save.missing, .problem { color: var(--problem); }
 
 .tool {
   display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px; white-space: nowrap;
@@ -107,3 +107,11 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .project-item { min-width: 0; display: grid; overflow-wrap: anywhere; }
 .project-list .hint, dialog p.hint { max-width: none; overflow-wrap: anywhere; }
 dialog p.hint { margin-top: 12px; }
+
+/* Windows High Contrast replaces our colours, so show "chosen" with system colours. */
+@media (forced-colors: active) {
+  .tabs button { border-bottom-color: Canvas; }
+  .tabs [aria-selected="true"] { border-bottom-color: Highlight; }
+  .tool[aria-pressed="true"] { border: 3px solid Highlight; }
+  .tip { border: 1px solid; }
+}

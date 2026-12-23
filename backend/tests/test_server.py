@@ -25,7 +25,7 @@ def test_create_save_open(client):
 
 @pytest.mark.parametrize("headers", [
     {"Origin": "https://evil.example"}, {"Origin": "null"}, {"Origin": "http://127.0.0.1:9999"}, {"Host": "evil.example"},
-    {"Host": "192.168.1.5:8765"},
+    {"Host": "192.168.1.5:8765"}, {"Host": "[bad"},
 ])
 def test_other_websites_are_refused(client, headers, tmp_path):
     assert client.post("/api/projects", json={"name": "Bad"}, headers=headers).status_code == 403

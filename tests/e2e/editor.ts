@@ -59,13 +59,18 @@ export async function create(page: Page, name: string) {
   await page.getByLabel("Project name").fill(name);
   await page.keyboard.press("Enter");
   await expect(projectName(page)).toHaveText(name);
+  await expect(page.getByLabel("Project name")).toHaveCount(0);
 }
 export async function rename(page: Page, name: string) {
   await page.keyboard.press("F2");
   await page.getByLabel("New name").fill(name);
   await page.keyboard.press("Enter");
   await expect(projectName(page)).toHaveText(name);
+  await expect(page.getByLabel("New name")).toHaveCount(0);
 }
+/** From now on, saves from this page reach nobody, so its changes exist only in the browser. */
+export const blockSaves = (page: Page) =>
+  page.route("**/api/projects/**", (r) => (r.request().method() === "PUT" ? new Promise(() => {}) : r.continue()));
 export async function open(page: Page, name: string) {
   await page.keyboard.press("Control+o");
   await page.getByRole("dialog").getByRole("button", { name }).click();
