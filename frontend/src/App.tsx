@@ -3,10 +3,10 @@ import {
   Music, SlidersHorizontal, Sparkles, Type, type LucideIcon,
 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
-import { onShortcut, shortcutFor } from "./actions";
+import { shortcutFor } from "./actions";
 import { api } from "./api";
 import { Dialogs } from "./Dialogs";
-import { reopenAfterRefresh, useEditor, type State } from "./store";
+import { useEditor, type State } from "./store";
 import { ToolButton } from "./ToolButton";
 
 const TABS: { name: string; icon: LucideIcon; later?: string }[] = [
@@ -30,11 +30,6 @@ export function App() {
   const state = useEditor();
   const { project, safeZone } = state;
 
-  useEffect(() => {
-    void reopenAfterRefresh();
-    window.addEventListener("keydown", onShortcut);
-    return () => window.removeEventListener("keydown", onShortcut);
-  }, []);
   useEffect(() => { document.title = project ? `${project.name} - my-editor` : "my-editor"; }, [project]);
 
   return (
