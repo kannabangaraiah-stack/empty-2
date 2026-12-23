@@ -1,0 +1,22 @@
+# Downloaded or generated code
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.log
+test-results/
+playwright-report/
+
+# Private settings, passwords and keys
+.env
+.env.*
+
+# Large media never belongs in Git
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.mp3
+*.m4a
