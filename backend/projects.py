@@ -1,0 +1,266 @@
+"""Creating, listing, opening and saving projects.
+
+A project is a folder. `project.json` inside it holds the editing instructions.
+Nothing in this file ever opens, changes or deletes a media file.
+"""
+
+import json
+import os
+import re
+import shutil
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from .locations import is_absolute_anywhere
+
+FORMAT_VERSION = 1
+PROJECT_FILE = "project.json"
+BACKUP_FILE = "project.backup.json"
+DAMAGED_FILE = "project.damaged.json"
+SUBFOLDERS = ("exports", "cache")
+MAX_NAME = 80
+
+# When the format changes, add {old_version: function that returns the next version's data}.
+UPGRADES: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+
+Json = dict[str, Any]
+
+
+class ProjectError(Exception):
+    """A problem to show to the user in plain words."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class SaveConflict(ProjectError):
+    def __init__(self) -> None:
+        super().__init__("This project was changed in another window.", 409)
+
+
+class _Part(BaseModel):
+    # "allow" keeps fields this version does not know, instead of quietly deleting them on save.
+    model_config = ConfigDict(extra="allow")
+
+
+class Canvas(_Part):
+    width: int = Field(1080, gt=0, le=8192)
+    height: int = Field(1920, gt=0, le=8192)
+    frameRate: int = Field(30, gt=0, le=240)
+
+
+class Media(_Part):
+    id: str
+    path: str = Field(min_length=1)
+    pathKind: Literal["relative", "absolute"]
+
+    @model_validator(mode="after")
+    def path_matches_its_kind(self) -> "Media":
+        if (self.pathKind == "absolute") != is_absolute_anywhere(self.path):
+            raise ValueError("media path does not match its pathKind")
+        return self
+
+
+class Track(_Part):
+    id: str
+    kind: Literal["captions", "video", "voice", "audio"]
+    name: str
+    clips: list[Json] = []
+
+
+class Project(_Part):
+    app: Literal["my-editor"] = "my-editor"
+    formatVersion: Literal[1] = FORMAT_VERSION
+    id: str
+    name: str = Field(min_length=1, max_length=MAX_NAME)
+    createdAt: str
+    savedAt: str
+    revision: int = Field(ge=1)
+    canvas: Canvas = Canvas()
+    media: list[Media] = []
+    tracks: list[Track]
+
+
+def default_tracks() -> list[Json]:
+    tracks = [{"id": "captions", "kind": "captions", "name": "Captions", "clips": []}]
+    for kind in ("video", "voice", "audio"):
+        for n in (1, 2, 3):
+            tracks.append({"id": f"{kind}-{n}", "kind": kind, "name": f"{kind.title()} {n}", "clips": []})
+    return tracks
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def clean_name(name: str) -> str:
+    name = " ".join(name.split())
+    if not name:
+        raise ProjectError("Please type a name for the project.")
+    if len(name) > MAX_NAME:
+        raise ProjectError(f"Please use a name of {MAX_NAME} characters or fewer.")
+    return name
+
+
+def folder_name_for(name: str) -> str:
+    """Turn a project name into a folder name that Windows, Mac and Linux all accept."""
+    folder = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
+    folder = " ".join(folder.split())[:60].strip(" .")
+    if re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", folder, re.IGNORECASE):
+        folder = f"{folder} project" if "." not in folder else f"Project {folder}"
+    return folder or "Project"
+
+
+def check_and_upgrade(data: Any) -> Json:
+    if not isinstance(data, dict) or not isinstance(data.get("formatVersion"), int):
+        raise ProjectError("This is not a my-editor project file.", 422)
+    if data["formatVersion"] > FORMAT_VERSION:
+        raise ProjectError("This project was made by a newer version of my-editor. Update my-editor to open it.", 422)
+    while data["formatVersion"] < FORMAT_VERSION:
+        upgrade = UPGRADES.get(data["formatVersion"])
+        if upgrade is None:
+            raise ProjectError("This project's format is too old to open.", 422)
+        data = upgrade(data)
+    try:
+        return Project.model_validate(data).model_dump()
+    except ValidationError as error:
+        raise ProjectError("The project file is damaged or incomplete.", 422) from error
+
+
+def write_safely(target: Path, data: bytes) -> None:
+    """Write a complete new file first, then swap it in. A crash leaves the old or new file, never half of one."""
+    temporary = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
+    try:
+        with open(temporary, "xb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:  # Windows: a virus scanner may hold the file for a moment.
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * 2**attempt)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_file(path: Path) -> Json:
+    try:
+        data = json.loads(path.read_bytes())
+    except (ValueError, RecursionError) as error:
+        raise ProjectError("The project file is damaged and cannot be read.", 422) from error
+    return check_and_upgrade(data)
+
+
+class ProjectStore:
+    def __init__(self, root: Path):
+        self.root = root
+        self._lock = threading.Lock()
+        # Which browser window saved each project last. Lets a window repeat a save whose reply got lost.
+        self._last_writer: dict[str, str] = {}
+
+    def _folder(self, folder: str) -> Path:
+        """Only ever a real folder directly inside the projects folder."""
+        path = self.root / folder
+        if not folder or folder in (".", "..") or re.search(r"[/\\:\x00]", folder) or path.is_symlink():
+            raise ProjectError("That is not a valid project folder.", 404)
+        if not (path / PROJECT_FILE).is_file() and not (path / BACKUP_FILE).is_file():
+            raise ProjectError("That project could not be found. It may have been moved or renamed.", 404)
+        return path
+
+    def _load(self, path: Path) -> tuple[Json, bool]:
+        """Returns the project, and whether the safety copy had to be used."""
+        try:
+            return read_file(path / PROJECT_FILE), False
+        except (ProjectError, FileNotFoundError) as problem:
+            if "newer version" in str(problem):
+                raise
+            try:
+                return read_file(path / BACKUP_FILE), True
+            except (ProjectError, FileNotFoundError):
+                raise problem from None
+
+    def list(self) -> list[Json]:
+        if not self.root.is_dir():
+            return []
+        found = []
+        for path in self.root.iterdir():
+            try:
+                self._folder(path.name)
+            except ProjectError:
+                continue
+            try:
+                project, _ = self._load(path)
+                found.append({"folder": path.name, "name": project["name"], "savedAt": project["savedAt"], "problem": None})
+            except (ProjectError, OSError) as error:
+                problem = str(error) if isinstance(error, ProjectError) else "This project cannot be read right now."
+                found.append({"folder": path.name, "name": path.name, "savedAt": "", "problem": problem})
+        return sorted(found, key=lambda item: item["savedAt"], reverse=True)
+
+    def create(self, name: str) -> Json:
+        name = clean_name(name)
+        base = folder_name_for(name)
+        self.root.mkdir(parents=True, exist_ok=True)
+        for n in range(1, 1000):
+            folder = base if n == 1 else f"{base} ({n})"
+            try:
+                (self.root / folder).mkdir()  # Fails if it exists, so nothing is ever overwritten.
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ProjectError("There are too many projects with this name. Please choose another.")
+        path = self.root / folder
+        for sub in SUBFOLDERS:
+            (path / sub).mkdir()
+        time_now = now()
+        project = Project(
+            id=str(uuid4()), name=name, createdAt=time_now, savedAt=time_now, revision=1,
+            tracks=[Track(**track) for track in default_tracks()],
+        ).model_dump()
+        self._write(path, project)
+        return {"folder": folder, "project": project, "usedBackup": False}
+
+    def open(self, folder: str) -> Json:
+        with self._lock:
+            project, used_backup = self._load(self._folder(folder))
+        return {"folder": folder, "project": project, "usedBackup": used_backup}
+
+    def save(self, folder: str, incoming: Any, base_revision: int, window: str, overwrite: bool) -> Json:
+        incoming = check_and_upgrade(incoming)
+        clean_name(incoming["name"])
+        with self._lock:
+            path = self._folder(folder)
+            current, used_backup = self._load(path)
+            if incoming["id"] != current["id"]:
+                raise ProjectError("The folder now holds a different project, so nothing was saved.", 409)
+            incoming.update(createdAt=current["createdAt"], savedAt=current["savedAt"], revision=current["revision"])
+            if incoming == current and not used_backup:
+                return {"revision": current["revision"], "savedAt": current["savedAt"]}
+            own_repeat = self._last_writer.get(folder) == window
+            if base_revision != current["revision"] and not own_repeat and not overwrite:
+                raise SaveConflict()
+            incoming.update(revision=current["revision"] + 1, savedAt=now())
+            main = path / PROJECT_FILE
+            if used_backup:
+                if main.is_file():
+                    shutil.copyfile(main, path / DAMAGED_FILE)
+            else:
+                write_safely(path / BACKUP_FILE, main.read_bytes())
+            self._write(path, incoming)
+            self._last_writer[folder] = window
+            return {"revision": incoming["revision"], "savedAt": incoming["savedAt"]}
+
+    @staticmethod
+    def _write(path: Path, project: Json) -> None:
+        write_safely(path / PROJECT_FILE, json.dumps(project, indent=2, ensure_ascii=False).encode("utf-8"))
