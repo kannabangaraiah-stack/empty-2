@@ -22,7 +22,7 @@ def test_new_project_is_a_folder_with_readable_json(store):
     made = store.create("My first réel 🎬")
     folder = store.root / made["folder"]
     text = (folder / PROJECT_FILE).read_text("utf-8")
-    assert "My first réel 🎬" in text and '\n  "formatVersion": 2' in text
+    assert "My first réel 🎬" in text and '\n  "formatVersion": 3' in text
     assert {p.name for p in folder.iterdir()} == {PROJECT_FILE, "exports", "cache", "media"}
     assert [t["name"] for t in made["project"]["tracks"]] == [
         "Captions", "Video 1", "Video 2", "Video 3", "Voice 1", "Voice 2", "Voice 3", "Audio 1", "Audio 2", "Audio 3",

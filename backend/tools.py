@@ -75,8 +75,8 @@ def explain(log: str) -> str:
     return f"FFmpeg could not finish. It said: {lines[-1][:200] if lines else 'nothing'}"
 
 
-def run_ffmpeg(work: Work, arguments: list, log_file: Path, on_frame: Callable[[float], None] | None = None) -> None:
-    """Runs FFmpeg to the end. on_frame gets the seconds finished so far."""
+def run_ffmpeg(work: Work, arguments: list, log_file: Path, on_frame: Callable[[float], None] | None = None) -> str:
+    """Runs FFmpeg to the end, and returns what it said. on_frame gets the seconds finished so far."""
     command = [program("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:1", *arguments]
     with open(log_file, "w+", encoding="utf-8", errors="replace") as log:
         process = work.start(command, stdout=subprocess.PIPE, stderr=log, text=True)
@@ -85,9 +85,12 @@ def run_ffmpeg(work: Work, arguments: list, log_file: Path, on_frame: Callable[[
             if on_frame and name == "out_time_us" and value.strip().lstrip("-").isdigit():
                 on_frame(int(value) / 1_000_000)
         process.stdout.close()
-        if work.finish(process) != 0:
-            log.seek(0)
-            raise ProjectError(explain(log.read()), 422)
+        code = work.finish(process)
+        log.seek(0)
+        said = log.read()
+        if code != 0:
+            raise ProjectError(explain(said), 422)
+        return said
 
 
 def probe(path: Path) -> dict:

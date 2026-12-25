@@ -7,12 +7,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 from uuid import uuid4
 
 from .export import Clock, Export
 from .locations import media_reference
-from .media import has_changed, inspect, prepare, stamp
+from .media import RECIPE, has_changed, inspect, is_outdated, make_version, measure_voice, prepare, stamp, version_name
 from .projects import Json, ProjectError, patiently, place_new
 from .tools import Cancelled, Work
 
@@ -45,7 +45,9 @@ class Jobs:
     def __init__(self) -> None:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
-        self._workers = {kind: ThreadPoolExecutor(1, thread_name_prefix=kind) for kind in ("import", "export")}
+        self._workers = {kind: ThreadPoolExecutor(1, thread_name_prefix=kind) for kind in ("import", "level", "export")}
+        self._versions = threading.Lock()  # Faster, slower and evened-out sounds are made one at a time.
+        self._version_work = Work()
 
     def get(self, job_id: str) -> Job:
         job = self._jobs.get(job_id)
@@ -74,10 +76,11 @@ class Jobs:
         """The editor is closing: end all work now, so that nothing keeps running unseen."""
         for job in list(self._jobs.values()):
             job.work.cancel()
+        self._version_work.cancel()
         for worker in self._workers.values():
             worker.shutdown(cancel_futures=True)
 
-    def tidy(self, folder: str, project_dir: Path, used: set[str]) -> None:
+    def tidy(self, folder: str, project_dir: Path, project: Json) -> None:
         """Clears half-made files that a crash left behind, and preview copies the project no longer uses."""
         if any(job["state"] in ("waiting", "working") for job in self.list(folder)):
             return
@@ -85,6 +88,8 @@ class Jobs:
         for leftover in [*cache.glob("*.tmp"), *cache.glob("export-*")]:
             if leftover.is_dir() and not leftover.is_symlink():
                 shutil.rmtree(leftover, ignore_errors=True)
+        used = {m["id"] for m in project["media"]}
+        versions = {(c["mediaId"], version_name(c["speed"], c["even"])) for t in project["tracks"] for c in t["clips"]}
         # Recent ones stay: another window may be busy with them, or an undo may still need them.
         old = time.time() - 24 * 3600
         for unfinished in [*(project_dir / "exports").glob("my-editor-*.part"), *(project_dir / "media").glob("my-editor-*.part")]:
@@ -93,6 +98,9 @@ class Jobs:
         for copy in cache.glob("*/source.json"):  # Only folders that this app made have this file.
             if copy.parent.name not in used and copy.stat().st_mtime < old:
                 shutil.rmtree(copy.parent, ignore_errors=True)
+        for version in cache.glob("*/version-*"):
+            if (version.parent.name, version.name) not in versions and version.stat().st_mtime < old:
+                version.unlink(missing_ok=True)
 
     def _add(self, job: Job, action: Callable[[Job], None]) -> Json:
         def run() -> None:
@@ -138,7 +146,7 @@ class Jobs:
             try:
                 facts = prepare(path, info, building, job.work, progress)
                 job.work.check()
-                (building / "source.json").write_text(json.dumps(stamp(path)))
+                (building / "source.json").write_text(json.dumps({**stamp(path), "recipe": RECIPE}))
                 if final.exists():
                     patiently(lambda: shutil.rmtree(final))
                 patiently(lambda: building.rename(final))
@@ -150,6 +158,41 @@ class Jobs:
         job.media_id = media_id
         return self._add(job, action)
 
+    def even_out(self, folder: str, project_dir: Path, media: Sequence[Json]) -> Json:
+        """Measures how loud voice files are. The answer goes into the project, so that Undo works and no file changes."""
+
+        def action(job: Job) -> None:
+            for n, item in enumerate(media):
+                sound = project_dir / "cache" / item["id"] / "audio.pcm"
+                if not sound.is_file():
+                    raise ProjectError(f"{item['name']} is still being prepared. Please try again in a moment.", 409)
+
+                def progress(value: float) -> None:
+                    job.progress = (n + value) / len(media)
+
+                try:
+                    job.result[item["id"]] = measure_voice(job.work, sound, sound.with_name(f"level-{job.id[:6]}.txt"), progress)
+                except ProjectError as error:
+                    raise ProjectError(f"{item['name']}: {error}", error.status) from error
+                finally:
+                    sound.with_name(f"level-{job.id[:6]}.txt").unlink(missing_ok=True)
+
+        return self._add(Job("level", folder, ", ".join(m["name"] for m in media)), action)
+
+    def version(self, cache: Path, speed: float, even: Json | None) -> Path:
+        """The faster, slower or evened-out version of a sound for the preview. Made when first needed."""
+        name = version_name(speed, even)
+        if not name:
+            return cache / "audio.pcm"
+        target = cache / name
+        if not target.is_file():
+            with self._versions:
+                if not target.is_file():
+                    if not (cache / "audio.pcm").is_file():
+                        raise ProjectError("The preview copy is missing.", 404)
+                    make_version(self._version_work, cache / "audio.pcm", target, speed, even)
+        return target
+
     def export(self, folder: str, project: Json, project_dir: Path, target_folder: Path, file_name: str) -> Json:
         def action(job: Job) -> None:
             target_folder.mkdir(parents=True, exist_ok=True)
@@ -158,10 +201,14 @@ class Jobs:
             def progress(value: float) -> None:
                 job.progress = min(0.999, value)
 
-            Export(project, project_dir, unfinished, project_dir / "cache" / f"export-{job.id[:8]}", job.work, progress).run()
+            export = Export(project, project_dir, unfinished, project_dir / "cache" / f"export-{job.id[:8]}", job.work, progress)
+            export.run()
             target = place_new(unfinished, target_folder, file_name, ".mp4")
             job.target = target
-            job.result = {"file": str(target), "name": target.name, "bytes": target.stat().st_size}
+            job.result = {
+                "file": str(target), "name": target.name, "bytes": target.stat().st_size,
+                "tooLoudAt": export.too_loud, "loudest": round(export.loudest, 4),
+            }
 
         return self._add(Job("export", folder, file_name), action)
 
@@ -178,7 +225,7 @@ def media_state(project: Json, project_dir: Path) -> list[Json]:
         states.append({
             "id": media["id"],
             "original": (project_dir / media["path"]).is_file(),
-            "ready": all((cache / name).is_file() for name in files) and not has_changed(project_dir, media),
+            "ready": all((cache / name).is_file() for name in files) and not has_changed(project_dir, media) and not is_outdated(project_dir, media),
         })
     return states
 

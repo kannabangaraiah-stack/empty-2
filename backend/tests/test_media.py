@@ -165,7 +165,7 @@ def test_export_follows_cuts_gaps_and_volume(tmp_path):
 def test_plan_obeys_mute_solo_hide_and_volume():
     media = [{"id": "m0", "name": "a", "kind": "video"}]
     def track(name, kind, **controls):
-        return {"id": name, "kind": kind, "clips": [{**clip(1, 0, 10), "volume": 0.5, "muted": False}], "muted": False, "solo": False, "hidden": False, "volume": 0.5, **controls}
+        return {"id": name, "kind": kind, "clips": [{**clip(1, 0, 10), "id": f"{name}-clip", "volume": 0.5, "muted": False}], "muted": False, "solo": False, "hidden": False, "volume": 0.5, **controls}
     base = {"canvas": {"width": 1080, "height": 1920}, "media": media}
     plan = make_plan({**base, "tracks": [track("v", "video"), track("a", "audio"), track("b", "voice")]})
     assert [s[2] for s in plan.sounds] == [0.25, 0.25] and len(plan.stretches[0][2]) == 1
@@ -233,10 +233,10 @@ def test_a_single_picture_video_and_odd_folder_names(tmp_path):
 
 def test_a_changed_original_is_noticed(tmp_path):
     from backend.jobs import media_state
-    from backend.media import stamp
+    from backend.media import RECIPE, stamp
     source = make(tmp_path / "tall.mp4", frames=30)
     project, folder = project_with(ProjectStore(tmp_path / "p"), [source], {"video-1": [clip(1, 0, 30)]})
-    (folder / "cache" / "m0" / "source.json").write_text(json.dumps(stamp(source)))
+    (folder / "cache" / "m0" / "source.json").write_text(json.dumps({**stamp(source), "recipe": RECIPE}))
     assert media_state(project, folder)[0]["ready"] is True
     make(source, frames=10)
     assert media_state(project, folder)[0]["ready"] is False

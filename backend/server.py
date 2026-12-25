@@ -18,13 +18,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .computer import Settings, pick, show_in_folder
 from .jobs import Jobs, media_state
 from .locations import projects_folder
 from .media import check_type
-from .projects import ProjectError, ProjectStore, folder_name_for, place_new
+from .projects import Evened, ProjectError, ProjectStore, folder_name_for, place_new
 
 HOST = "127.0.0.1"  # This computer only. Never change this to 0.0.0.0.
 APP_FOLDER = Path(__file__).resolve().parent.parent
@@ -55,6 +55,10 @@ class SaveProject(BaseModel):
 
 class ImportFiles(BaseModel):
     paths: list[str]
+
+
+class EvenOut(BaseModel):
+    media: list[str]
 
 
 class Pick(BaseModel):
@@ -174,7 +178,7 @@ def create_app(root: Path) -> FastAPI:
     @app.get("/api/projects/{folder}/media")
     def list_media_state(folder: str):
         project = store.open(folder)["project"]
-        jobs.tidy(folder, store.path(folder), {m["id"] for m in project["media"]})
+        jobs.tidy(folder, store.path(folder), project)
         return media_state(project, store.path(folder))
 
     @app.post("/api/projects/{folder}/media/{media_id}/prepare")
@@ -194,6 +198,24 @@ def create_app(root: Path) -> FastAPI:
         if not file.is_file():
             raise ProjectError("The preview copy is missing.", 404)
         return FileResponse(file, media_type=PREVIEW_FILES[name])
+
+    @app.get("/api/projects/{folder}/sound/{media_id}")
+    def changed_sound(folder: str, media_id: str, speed: float = 1, even: str = ""):
+        """A faster, slower or evened-out version of a sound, for the preview."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", media_id) or not 0.25 <= speed <= 4:
+            raise ProjectError("There is no such sound.", 404)
+        try:
+            wanted = Evened.model_validate_json(even).model_dump() if even else None
+        except ValidationError:
+            raise ProjectError("There is no such sound.", 404) from None
+        return FileResponse(jobs.version(store.path(folder) / "cache" / media_id, speed, wanted), media_type="application/octet-stream")
+
+    @app.post("/api/projects/{folder}/even")
+    def even_out(folder: str, body: EvenOut):
+        media = [m for m in store.open(folder)["project"]["media"] if m["id"] in body.media and m["audioFrames"]]
+        if not media:
+            raise ProjectError("That sound is not in this project.", 404)
+        return jobs.even_out(folder, store.path(folder), media)
 
     # ---- Background tasks ----
 

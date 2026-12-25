@@ -6,17 +6,21 @@ Timing rule for the whole app: everything is counted in whole project frames (30
 Frame n of a preview copy is, by construction, the picture the export uses for frame n.
 """
 
+import hashlib
 import json
+import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 import numpy
 import pillow_heif
 from PIL import Image, ImageCms, ImageOps
 
-from .projects import ProjectError
+from .mix import percent
+from .projects import ProjectError, patiently
 from .tools import Work, probe, run_ffmpeg, source
 
 FPS = 30
@@ -43,6 +47,7 @@ class Info:
     height: int = 0
     video_stream: int | None = None
     audio_stream: int | None = None
+    channels: int = 0
     transfer: str = ""
     primaries: str = ""
     matrix: str = ""
@@ -69,6 +74,9 @@ def check_type(path: Path) -> str:
     return suffix
 
 
+RECIPE = 2  # Goes up when preview copies are made differently, so that old ones are remade.
+
+
 def stamp(path: Path) -> dict[str, int]:
     """Tells whether a file was changed later by another program."""
     facts = path.stat()
@@ -80,7 +88,14 @@ def has_changed(project_dir: Path, media: dict[str, Any]) -> bool:
     original = project_dir / media["path"]
     try:
         made_from = json.loads((project_dir / "cache" / media["id"] / "source.json").read_text())
-        return original.is_file() and made_from != stamp(original)
+        return original.is_file() and any(made_from[key] != value for key, value in stamp(original).items())
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def is_outdated(project_dir: Path, media: dict[str, Any]) -> bool:
+    try:
+        return json.loads((project_dir / "cache" / media["id"] / "source.json").read_text()).get("recipe") != RECIPE
     except (OSError, ValueError):
         return False
 
@@ -103,7 +118,7 @@ def inspect(path: Path) -> Info:
     for stream in data.get("streams", []):
         info.seconds = info.seconds or float(stream.get("duration") or 0)
         if stream.get("codec_type") == "audio" and info.audio_stream is None and stream.get("codec_name"):
-            info.audio_stream = stream["index"]
+            info.audio_stream, info.channels = stream["index"], stream.get("channels", 0)
         # Music files can carry a cover picture, which FFmpeg lists as a one-frame video.
         elif stream.get("codec_type") == "video" and info.video_stream is None and not stream["disposition"].get("attached_pic"):
             info.video_stream = stream["index"]
@@ -153,8 +168,10 @@ def steady(info: Info) -> str:
 
 def audio_arguments(info: Info, target: Path) -> list[str]:
     """Any sound becomes plain 48 kHz stereo, with silence filled in where the file has gaps."""
+    # Left alone, FFmpeg would make a one-channel recording quieter when it spreads it over two.
+    both = "pan=stereo|c0=c0|c1=c0," if info.channels == 1 else ""
     return [
-        "-map", f"0:{info.audio_stream}", "-af", f"asetpts=PTS-{info.start:.6f}/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0",
+        "-map", f"0:{info.audio_stream}", "-af", f"{both}asetpts=PTS-{info.start:.6f}/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0",
         "-ac", "2", "-c:a", "pcm_s16le", "-f", "s16le", f"file:{target}",
     ]
 
@@ -251,14 +268,88 @@ def prepare(path: Path, info: Info, folder: Path, work: Work, progress: Callable
     return facts
 
 
-def write_waveform(sound: Path, target: Path) -> int:
-    """One loudness value (0 to 255) for each project frame. Returns how many frames of sound there are."""
-    samples = numpy.memmap(sound, dtype="<i2", mode="r") if sound.stat().st_size else numpy.zeros(0, "<i2")
+# ---- Faster, slower and evened-out versions of a sound. Preview and export both make them with these recipes. ----
+
+# "Even voice level" brings every voice to this loudness. Set here on purpose: FFmpeg's own defaults (-24) are for TV.
+VOICE_TARGET = {"target": -16.0, "peak": -1.5, "range": 11.0}
+RAW_SOUND = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2"]
+
+
+def speed_filters(speed: float) -> list[str]:
+    """FFmpeg's atempo changes speed and keeps the pitch. It sounds best between half and double, so it is used in steps."""
+    left = percent(speed) / 100
+    filters = []
+    while left != 1:
+        part = min(2.0, max(0.5, left))
+        filters.append(f"atempo={part:.6f}")
+        if part < 1:  # When slowing down, atempo is early by about this much. Measured with beeps.
+            filters.append(f"adelay={round(800 / part)}S:all=1")
+        left = round(left / part, 6)
+    return filters
+
+
+def loudness_filter(even: dict[str, float], measured: bool) -> str:
+    first = f"loudnorm=I={even['target']}:TP={even['peak']}:LRA={even['range']}"
+    if not measured:
+        return f"{first}:print_format=json"
+    return (
+        f"{first}:measured_I={even['measured']}:measured_TP={even['measuredPeak']}:measured_LRA={even['measuredRange']}"
+        f":measured_thresh={even['measuredThreshold']}:offset={even['offset']}:linear=true"
+    )
+
+
+def measure_voice(work: Work, sound: Path, log: Path, progress: Callable[[float], None]) -> dict[str, float]:
+    """The first of loudnorm's two passes: only listens. The second pass is in make_version."""
+    seconds = sound.stat().st_size / 4 / SAMPLE_RATE
+    text = run_ffmpeg(
+        work, ["-loglevel", "info", *RAW_SOUND, "-i", f"file:{sound}", "-af", loudness_filter(VOICE_TARGET, False), "-f", "null", "-"], log,
+        lambda done: progress(min(0.98, done / seconds) if seconds else 0),
+    )
+    found = json.loads(text[text.rindex("{") : text.rindex("}") + 1])
+    numbers = {key: float(found[f"{name}"]) for key, name in (
+        ("measured", "input_i"), ("measuredPeak", "input_tp"), ("measuredRange", "input_lra"), ("measuredThreshold", "input_thresh"), ("offset", "target_offset"),
+    )}
+    if not all(math.isfinite(n) for n in numbers.values()) or numbers["measured"] < -69:
+        raise ProjectError("This recording is silent, or too quiet to even out.", 422)
+    return {**VOICE_TARGET, **numbers}
+
+
+def version_name(speed: float, even: dict[str, float] | None) -> str | None:
+    """A file name for one version of a sound. None if it is simply the sound itself."""
+    if percent(speed) == 100 and not even:
+        return None
+    text = json.dumps([percent(speed), even and {key: float(value) for key, value in even.items()}], sort_keys=True)
+    return f"version-{hashlib.sha256(text.encode()).hexdigest()[:16]}.pcm"
+
+
+def make_version(work: Work, sound: Path, target: Path, speed: float, even: dict[str, float] | None) -> None:
+    samples = sound.stat().st_size // 4
+    length = -(-samples * 100 // percent(speed))
+    # loudnorm works at a higher sample rate inside, so its result is brought back to ours.
+    filters = [loudness_filter(even, True), f"aresample={SAMPLE_RATE}"] if even else []
+    filters += [*speed_filters(speed), f"atrim=end_sample={length}", f"apad=whole_len={length}"]
+    unfinished = target.with_name(f"{target.name}.{uuid4().hex[:6]}.part")
+    try:
+        run_ffmpeg(work, [*RAW_SOUND, "-i", f"file:{sound}", "-af", ",".join(filters), *RAW_SOUND, f"file:{unfinished}"], unfinished.with_suffix(".txt"))
+        patiently(lambda: unfinished.replace(target))
+    finally:
+        unfinished.unlink(missing_ok=True)
+        unfinished.with_suffix(".txt").unlink(missing_ok=True)
+
+
+def loudest_moments(samples: numpy.ndarray) -> bytes:
+    """One value (0 to 255) for each project frame."""
     step = SAMPLES_PER_FRAME * 2
     peaks = bytearray()
     for start in range(0, len(samples), step * 1000):
         block = numpy.abs(samples[start : start + step * 1000].astype(numpy.int32))
         block = numpy.pad(block, (0, -len(block) % step)).reshape(-1, step)
         peaks += numpy.minimum(block.max(axis=1) >> 7, 255).astype(numpy.uint8).tobytes()
+    return bytes(peaks)
+
+
+def write_waveform(sound: Path, target: Path) -> int:
+    """Returns how many frames of sound there are."""
+    peaks = loudest_moments(numpy.memmap(sound, dtype="<i2", mode="r") if sound.stat().st_size else numpy.zeros(0, "<i2"))
     target.write_bytes(peaks)
     return len(peaks)

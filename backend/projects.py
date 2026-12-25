@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from .locations import is_absolute_anywhere
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 PROJECT_FILE = "project.json"
 BACKUP_FILE = "project.backup.json"
 DAMAGED_FILE = "project.damaged.json"
@@ -45,7 +45,13 @@ def add_track_controls_and_markers(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "formatVersion": 2, "tracks": tracks, "markers": data.get("markers", [])}
 
 
-TRACK_CONTROLS = {"muted": False, "solo": False, "hidden": False, "locked": False, "volume": 1.0}
+@upgrade(2)
+def add_sound_tools(data: dict[str, Any]) -> dict[str, Any]:
+    """Round 1 projects had no speed, fades or ducking. The new fields below start at values that change nothing."""
+    return {**data, "formatVersion": 3}
+
+
+TRACK_CONTROLS = {"muted": False, "solo": False, "hidden": False, "locked": False, "volume": 1.0, "duck": False, "duckAmount": 0.7}
 
 Json = dict[str, Any]
 
@@ -100,6 +106,26 @@ class Media(_Part):
         return self
 
 
+class VolumePoint(_Part):
+    """`at` counts from the start of the file at the clip's speed, like the clip's `in`. So trimming moves no points."""
+
+    at: Frames
+    volume: Volume
+
+
+class Evened(_Part):
+    """What FFmpeg measured in the whole file, and the loudness to bring it to. The sound itself is never stored."""
+
+    target: float = Field(ge=-70, le=-5)
+    peak: float = Field(ge=-9, le=0)
+    range: float = Field(ge=1, le=50)
+    measured: float = Field(ge=-99, le=0)
+    measuredPeak: float = Field(ge=-99, le=99)
+    measuredRange: float = Field(ge=0, le=99)
+    measuredThreshold: float = Field(ge=-99, le=0)
+    offset: float = Field(ge=-99, le=99)
+
+
 class Clip(_Part):
     """A piece of a file on a track. All positions are whole project frames, so nothing can drift."""
 
@@ -111,7 +137,20 @@ class Clip(_Part):
     volume: Volume = 1.0
     muted: bool = False
     fit: Literal["fit", "fill", "blur"] = "blur"
+    # A clip's length, `in`, points and fades all count frames as they are heard, so after the speed change.
+    speed: float = Field(1.0, ge=0.25, le=4)
+    fadeIn: Frames = 0
+    fadeOut: Frames = 0
+    crossfade: Frames = 0  # With the clip just before this one, if they touch.
+    points: list[VolumePoint] = Field([], max_length=2000)
+    even: Evened | None = None
     link: Id | None = None  # A video and its own sound share a link and move together.
+
+    @model_validator(mode="after")
+    def points_are_in_order(self) -> "Clip":
+        if any(a.at >= b.at for a, b in zip(self.points, self.points[1:])):
+            raise ValueError("volume points are out of order")
+        return self
 
 
 class Track(_Part):
@@ -124,6 +163,8 @@ class Track(_Part):
     hidden: bool = False
     locked: bool = False
     volume: Volume = 1.0
+    duck: bool = False  # For Audio tracks: go down while a Voice track is heard.
+    duckAmount: float = Field(0.7, ge=0, le=1)
 
 
 class Marker(_Part):
@@ -134,7 +175,7 @@ class Marker(_Part):
 
 class Project(_Part):
     app: Literal["my-editor"] = "my-editor"
-    formatVersion: Literal[2] = FORMAT_VERSION
+    formatVersion: Literal[3] = FORMAT_VERSION
     id: str
     name: str = Field(min_length=1, max_length=MAX_NAME)
     createdAt: str

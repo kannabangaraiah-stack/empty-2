@@ -14,9 +14,10 @@ from typing import Any, Callable
 import numpy
 
 from .media import (
-    FPS, KEEP_CLOCK, SAMPLE_RATE, SAMPLES_PER_FRAME, Info, audio_arguments, has_changed, inspect, open_image, steady, timing_input,
-    video_filter,
+    FPS, KEEP_CLOCK, SAMPLE_RATE, SAMPLES_PER_FRAME, Info, audio_arguments, has_changed, inspect, loudest_moments, make_version,
+    open_image, steady, timing_input, version_name, video_filter,
 )
+from .mix import audible, percent, shapes, source_frame
 from .projects import ProjectError
 from .tools import Work, explain, program, run_ffmpeg
 
@@ -31,6 +32,7 @@ class Plan:
     total: int
     # (first frame, how many, layers from back to front)
     stretches: list[tuple[int, int, list[tuple[Json, Json]]]] = field(default_factory=list)
+    # (clip, its file, steady loudness)
     sounds: list[tuple[Json, Json, float]] = field(default_factory=list)
 
 
@@ -58,21 +60,16 @@ def make_plan(project: Json) -> Plan:
         shown = [(c, media[c["mediaId"]]) for t in layers for c in t["clips"] if c["start"] <= first < c["start"] + c["length"]]
         plan.stretches.append((first, last - first, shown))
 
-    audible = [t for t in tracks if t["kind"] in ("voice", "audio")]
-    solo = any(t["solo"] for t in audible)
-    for track in audible:
-        if track["muted"] or (solo and not track["solo"]):
-            continue
-        for clip in track["clips"]:
-            gain = track["volume"] * clip["volume"]
-            if not clip["muted"] and gain > 0:
-                plan.sounds.append((clip, media[clip["mediaId"]], gain))
+    gains = audible(project)
+    plan.sounds = [(c, media[c["mediaId"]], gains[c["id"]]) for t in tracks if t["kind"] in ("voice", "audio") for c in t["clips"] if gains[c["id"]]]
     return plan
 
 
 class Export:
     def __init__(self, project: Json, project_dir: Path, target: Path, temporary: Path, work: Work, progress: Callable[[float], None]):
-        self.plan = make_plan(project)
+        self.project, self.plan = project, make_plan(project)
+        self.too_loud: int | None = None  # The first frame where the mix is louder than a file can hold.
+        self.loudest = 0.0
         self.project_dir, self.target, self.temporary = project_dir, target, temporary
         self.work, self.progress = work, progress
         self.found: dict[str, tuple[Path, Info]] = {}
@@ -106,17 +103,32 @@ class Export:
 
     def mix_sound(self) -> Path:
         """Adds up all sounds at exact sample positions, just as the preview does."""
-        decoded = {}
+        plain, decoded = {}, {}
         for _, media, _ in self.plan.sounds:
-            if media["id"] not in decoded:
+            if media["id"] not in plain:
                 path, info = self.original(media)
                 if info.audio_stream is None:  # Replaced by a copy without sound.
-                    decoded[media["id"]] = numpy.zeros((0, 2), "<i2")
+                    plain[media["id"]] = None
                     continue
-                raw = self.temporary / f"{len(decoded)}.pcm"
+                raw = plain[media["id"]] = self.temporary / f"{len(plain)}.pcm"
                 run_ffmpeg(self.work, [*KEEP_CLOCK, *timing_input(path, info), *audio_arguments(info, raw)], self.temporary / "log.txt")
-                size = raw.stat().st_size // 4
-                decoded[media["id"]] = numpy.memmap(raw, dtype="<i2", mode="r", shape=(size, 2)) if size else numpy.zeros((0, 2), "<i2")
+        for clip, media, _ in self.plan.sounds:
+            raw, name = plain[media["id"]], version_name(clip["speed"], clip["even"])
+            if (media["id"], name) not in decoded:
+                if raw and name:
+                    version = self.temporary / f"{media['id']}-{name}"
+                    make_version(self.work, raw, version, clip["speed"], clip["even"])
+                    raw = version
+                size = raw.stat().st_size // 4 if raw else 0
+                decoded[media["id"], name] = numpy.memmap(raw, dtype="<i2", mode="r", shape=(size, 2)) if size else numpy.zeros((0, 2), "<i2")
+        peaks = {}
+        if any(t["duck"] for t in self.project["tracks"]):
+            voices = {c["mediaId"] for t in self.project["tracks"] if t["kind"] == "voice" for c in t["clips"]}
+            peaks = {
+                m: numpy.frombuffer(loudest_moments(numpy.memmap(plain[m], dtype="<i2", mode="r")), numpy.uint8)
+                for m in voices if plain.get(m) and plain[m].stat().st_size
+            }
+        shape = shapes(self.project, peaks)
         mixed = self.temporary / "mix.pcm"
         with open(mixed, "wb") as file:
             step = FPS * 2
@@ -125,12 +137,19 @@ class Export:
                 last = min(first + step, self.plan.total)
                 block = numpy.zeros(((last - first) * SAMPLES_PER_FRAME, 2), numpy.float32)
                 for clip, media, gain in self.plan.sounds:
-                    begin, end = max(first, clip["start"]), min(last, clip["start"] + clip["length"])
+                    heard, curve = shape[clip["id"]]
+                    begin, end = max(first, heard), min(last, heard + len(curve) - 1)
                     if begin < end:
                         offset = (begin - clip["start"] + clip["in"]) * SAMPLES_PER_FRAME
-                        part = decoded[media["id"]][offset : offset + (end - begin) * SAMPLES_PER_FRAME]
+                        part = decoded[media["id"], version_name(clip["speed"], clip["even"])][offset : offset + (end - begin) * SAMPLES_PER_FRAME]
+                        samples = numpy.arange(len(part)) / SAMPLES_PER_FRAME
+                        loud = numpy.interp(samples, numpy.arange(end - begin + 1), curve[begin - heard : end - heard + 1])
                         at = (begin - first) * SAMPLES_PER_FRAME
-                        block[at : at + len(part)] += part.astype(numpy.float32) * (gain / 32768)
+                        block[at : at + len(part)] += part * (loud * gain / 32768).astype(numpy.float32)[:, None]
+                over = numpy.abs(block).max(axis=1)
+                self.loudest = max(self.loudest, float(over.max()))
+                if self.too_loud is None and self.loudest > 1:
+                    self.too_loud = first + int(numpy.argmax(over > 1)) // SAMPLES_PER_FRAME
                 file.write(numpy.clip(block, -1, 1).astype("<f4").tobytes())
         decoded.clear()
         return mixed
@@ -201,8 +220,14 @@ class Export:
                 look = "format=yuva420p" if media["alpha"] else "format=yuv420p"
                 colour = lambda w, h: f"scale={w}:{h}:flags=bicubic:out_color_matrix=bt709:out_range=tv,{look},setsar=1"
             else:
-                inputs += timing_input(path, info, max(0, offset / FPS - 1))
-                begin = f"[{n}:{info.video_stream}]{steady(info)},trim=start_pts={offset}:end_pts={offset + count},setpts=PTS-{offset},"
+                speed = clip["speed"]
+                shown, last_shown = source_frame(offset, speed), source_frame(offset + count - 1, speed)
+                inputs += timing_input(path, info, max(0, shown / FPS - 1))
+                begin = f"[{n}:{info.video_stream}]{steady(info)},trim=start_pts={shown}:end_pts={last_shown + 1},"
+                if percent(speed) != 100:
+                    # Each picture of the file is shown from the first moment that has reached it, just as source_frame says.
+                    begin += f"settb=1/{FPS * percent(speed)},setpts=PTS*100/{percent(speed)},fps={FPS}:round=up:start_time={offset / FPS:.9f},"
+                begin += f"setpts=PTS-{offset},"
                 colour = lambda w, h, info=info: video_filter(info, w, h)
             mode = clip["fit"]
             x, y, w, h = place(info.width, info.height, W, H, mode)
