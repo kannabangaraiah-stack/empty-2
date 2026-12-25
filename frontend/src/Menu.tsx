@@ -42,17 +42,17 @@ export function Menu() {
     const now = buttons.indexOf(document.activeElement as HTMLButtonElement);
     const to = { ArrowDown: now + 1, ArrowUp: now - 1, Home: 0, End: -1 }[e.key];
     if (to !== undefined) { e.preventDefault(); buttons.at(to % buttons.length)?.focus(); }
-    if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); set({ menu: null }); }
+    if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); set({ menu: null }); }
   };
   return (
     <div ref={ref} role="menu" aria-label={menu.title} className="menu" onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
       {menu.items.map(({ name, input }) => {
-        const { icon: Icon, label, shortcuts, blocked } = action(name);
+        const { icon: Icon, label, labelNow, shortcuts, blocked } = action(name);
         const reason = blocked?.(getState());
         return (
           <button key={name} type="button" role="menuitem" aria-disabled={reason ? true : undefined} title={reason ?? undefined}
             onClick={() => { set({ menu: null }); void run(name, input); }}>
-            <Icon size={16} aria-hidden /> <span>{label}</span> <kbd>{shortcuts?.[0]}</kbd>
+            <Icon size={16} aria-hidden /> <span>{labelNow?.(getState()) ?? label}</span> <kbd>{shortcuts?.[0]}</kbd>
           </button>
         );
       })}

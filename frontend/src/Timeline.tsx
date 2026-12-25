@@ -1,4 +1,4 @@
-import { AudioLines, Captions, Film, Link2, Lock, MapPin, Mic, VolumeX, type LucideIcon } from "lucide-react";
+import { AudioLines, Captions, Film, Headphones, Link2, Lock, MapPin, Mic, VolumeX, type LucideIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type PointerEvent, type RefObject } from "react";
 import { run, timelineView } from "./actions";
 import { api } from "./api";
@@ -8,7 +8,7 @@ import { player, usePlayhead, usePlaying } from "./player/player";
 import { clipEnd, findMedia, FPS, isSound, timeText, totalFrames, type Clip, type Media, type Project, type Track } from "./project";
 import { uiScale } from "./scale";
 import { getState, set, useEditor } from "./store";
-import { addMedia, findClip, IMAGE_FRAMES, moveClips, NO_CONTROLS, snap, trimClip, withLinks } from "./timeline";
+import { addMedia, findClip, findGap, IMAGE_FRAMES, moveClips, NO_CONTROLS, snap, trimClip, withLinks } from "./timeline";
 import { ToolButton } from "./ToolButton";
 import { useTooltip } from "./tooltip";
 
@@ -28,7 +28,7 @@ const CLIP_MENU = ["clip.split", "clip.copy", "clip.cut", "clip.duplicate", "cli
 interface Drag { project: Project; snapAt: number | null; drop: () => void }
 
 export function Timeline() {
-  const { project, zoom, snapping, marker } = useEditor();
+  const { project, zoom, snapping, marker, gap } = useEditor();
   const scroller = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ left: 0, width: 800 });
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -60,10 +60,14 @@ export function Timeline() {
     const el = e.currentTarget;
     el.setPointerCapture(e.pointerId);
     player.pause();
+    const before = player.frame;
     const go = (x: number) => player.seek(frameAt(x));
     go(e.clientX);
+    const stop = () => { el.onpointermove = el.onpointerup = el.onpointercancel = null; window.removeEventListener("keydown", escape, true); };
+    const escape = (key: globalThis.KeyboardEvent) => { if (key.key === "Escape") { key.stopPropagation(); player.seek(before); stop(); } };
     el.onpointermove = (move) => go(move.clientX);
-    el.onpointerup = el.onpointercancel = () => { el.onpointermove = el.onpointerup = el.onpointercancel = null; };
+    el.onpointerup = el.onpointercancel = stop;
+    window.addEventListener("keydown", escape, true);
   };
 
   /** Follows the mouse from pressing a clip until letting go. Esc cancels. */
@@ -149,6 +153,12 @@ export function Timeline() {
     }
   };
 
+  const chooseGap = (track: Track, x: number) => {
+    const frame = frameAt(x);
+    set({ selection: [], track: null, marker: null, gap: project && findGap(project, track.id, frame) ? { track: track.id, frame } : null });
+  };
+  const chosenGap = gap && project && findGap(project, gap.track, gap.frame);
+
   const silent = (track: Track) => isSound(track) && (track.muted || (!track.solo && (shown?.tracks ?? []).some((t) => t.solo && isSound(t))));
 
   return (
@@ -189,8 +199,11 @@ export function Timeline() {
                   if (id && to) { e.preventDefault(); void run("media.addToTimeline", { id, track: track.id, frame: to.start }); scroller.current?.focus({ preventScroll: true }); }
                 }}>
                 <TrackHeader track={track} active={!!project} />
-                <div className="lane" onPointerDown={(e) => { if (e.target === e.currentTarget && e.button === 0) { set({ selection: [], track: null, marker: null }); scrub(e); } }}>
+                <div className="lane"
+                  onPointerDown={(e) => { if (e.target === e.currentTarget && e.button === 0) { chooseGap(track, e.clientX); scrub(e); } }}
+                  onContextMenu={(e) => { if (e.target === e.currentTarget && project) { chooseGap(track, e.clientX); openMenu(e, "Empty space", [{ name: "gap.close" }, { name: "clip.paste" }]); } }}>
                   {track.kind === "captions" && <span className="lane-note">Captions arrive in Round 3</span>}
+                  {chosenGap && gap?.track === track.id && !drag && <span className="gap" style={{ left: chosenGap.start * zoom, width: chosenGap.length * zoom }} />}
                   {track.clips.map((clip) => <ClipBox key={clip.id} clip={clip} track={track} media={findMedia(shown!, clip.mediaId)} zoom={zoom} grab={grab} dragging={!!drag} />)}
                   {ghost?.track === track.id && <span className={"ghost" + (ghost.problem ? " problem" : "")} style={{ left: ghost.start * zoom, width: ghost.length * zoom }}>{ghost.problem}</span>}
                 </div>
@@ -248,7 +261,7 @@ function TrackHeader({ track, active }: { track: Track; active: boolean }) {
     <div className="track-head">
       {active && track.kind !== "captions" ? (
         <button type="button" className="track-name" aria-pressed={chosen} onClick={() => run("track.select", input)} {...props}>
-          <Icon size={14} aria-hidden /> {track.name}{track.solo && <span className="solo">Solo</span>}
+          <Icon size={14} aria-hidden /> {track.name}{track.solo && <span className="solo"><Headphones size={16} aria-hidden /><span className="sr">, solo</span></span>}
         </button>
       ) : <span className="track-name"><Icon size={14} aria-hidden /> {track.name}</span>}
       {tip}
@@ -267,7 +280,9 @@ function TrackHeader({ track, active }: { track: Track; active: boolean }) {
 function ClipBox({ clip, track, media, zoom, grab, dragging }: {
   clip: Clip; track: Track; media?: Media; zoom: number; dragging: boolean; grab: (e: PointerEvent<HTMLElement>, clip: Clip) => void;
 }) {
-  const { selection, folder, files } = useEditor();
+  const { project, selection, folder, files } = useEditor();
+  // A video shows that its own sound is off, because the sound's track may be out of view.
+  const muted = clip.muted || (!!clip.link && !!project?.tracks.some((t) => t.clips.some((c) => c.link === clip.link && c.muted)));
   const selected = selection.includes(clip.id);
   const sound = isSound(track);
   const width = clip.length * zoom;
@@ -276,14 +291,14 @@ function ClipBox({ clip, track, media, zoom, grab, dragging }: {
   return (
     <button type="button" data-clip={clip.id} className={"clip" + (selected ? " selected" : "") + (clip.muted ? " muted" : "") + (dragging && selected ? " dragging" : "")}
       style={{ left: clip.start * zoom, width }} aria-pressed={selected} tabIndex={selected || (!selection.length && track.clips[0] === clip) ? 0 : -1}
-      aria-label={`${media?.name ?? "Missing file"}${sound ? ", sound" : ""}, on ${track.name}, at ${timeText(clip.start)}, lasts ${timeText(clip.length)}${clip.muted ? ", muted" : ""}`}
+      aria-label={`${media?.name ?? "Missing file"}${sound ? ", sound" : ""}, on ${track.name}, at ${timeText(clip.start)}, lasts ${timeText(clip.length)}${muted ? ", muted" : ""}${track.locked ? ", locked" : ""}${track.hidden ? ", hidden" : ""}`}
       onPointerDown={(e) => grab(e, clip)}
       onClick={(e) => { if (e.detail === 0) run("clip.select", { ids: withLinks(getState().project!, [clip.id]) }); }}
       onContextMenu={(e) => { if (!selected) run("clip.select", { ids: withLinks(getState().project!, [clip.id]) }); openMenu(e, "Clip", CLIP_MENU.map((name) => ({ name }))); }}>
       {sound && ready && media && <Waveform folder={folder!} clip={clip} width={width} />}
       {picture && <span className="clip-picture" style={{ backgroundImage: picture }} />}
       <span className="clip-name">
-        {track.locked && <Lock size={12} aria-hidden />}{clip.link && <Link2 size={12} aria-hidden />}{clip.muted && <VolumeX size={12} aria-hidden />}
+        {track.locked && <Lock size={12} aria-hidden />}{clip.link && <Link2 size={12} aria-hidden />}{muted && <VolumeX size={12} aria-hidden />}
         {media?.name ?? "Missing file"}
       </span>
       {!track.locked && <><span className="edge start" data-edge="start" /><span className="edge end" data-edge="end" /></>}

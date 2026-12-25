@@ -80,7 +80,7 @@ def check_tools() -> None:
         print(f"  Node.js  OK ({version})")
 
     for tool, programs, need in (
-        ("FFmpeg", ("ffmpeg", "ffprobe"), "You need it from Round 1, to work with videos."),
+        ("FFmpeg", ("ffmpeg", "ffprobe"), "You need it to import and export videos."),
         ("Git", ("git",), "You need it to keep a history of the app's code."),
     ):
         if all(shutil.which(program) for program in programs):

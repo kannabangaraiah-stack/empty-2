@@ -26,6 +26,7 @@ class Player {
   private sound: Sound | null = null;
   private run = 0;
   private drawing = 0;
+  private tidied = 0;
   private listeners = new Set<() => void>();
   /** For tests: called with the frame number just after a complete picture is drawn. */
   onDrawn: ((frame: number) => void) | null = null;
@@ -40,6 +41,7 @@ class Player {
 
   /** Called after every change to the project. */
   setProject(project: Project | null, folder: string | null) {
+    if (project === this.project && (folder ?? "") === this.folder) return;
     const changedFile = project?.id !== this.project?.id || folder !== this.folder;
     this.project = project;
     this.folder = folder ?? "";
@@ -51,6 +53,7 @@ class Player {
       this.readyImages.forEach((i) => i.close());
       this.readyImages.clear();
       this.frame = 0;
+      this.canvas?.getContext("2d")?.reset(); // The old project's picture must not stay.
       this.tell();
     }
     const layout = project ? layoutOf(project) : "";
@@ -72,6 +75,8 @@ class Player {
     for (const track of this.project?.tracks ?? []) for (const clip of track.clips)
       if (clip.mediaId === mediaId) { this.videos.get(clip.id)?.close(); this.videos.delete(clip.id); }
     this.images.delete(mediaId);
+    this.readyImages.get(mediaId)?.close();
+    this.readyImages.delete(mediaId);
     void this.show();
   }
 
@@ -87,7 +92,7 @@ class Player {
     const project = this.project;
     if (!project) return;
     const end = totalFrames(project);
-    if (!end) return;
+    if (!end) { this.pause(); return; }
     this.sound?.stop();
     const run = ++this.run;
     if (direction === 1 && this.frame >= end) this.frame = 0;
@@ -103,6 +108,7 @@ class Player {
       const sound = (this.sound ??= new Sound(this.address));
       const zero = await sound.start(project, from);
       if (run !== this.run) return;
+      sound.update(this.project!); // Mute or volume may have changed while the sound was loading.
       // Sound takes a moment to travel from the browser to the speakers. Pictures wait for it.
       position = () => from + (sound.context.currentTime - zero - (sound.context.outputLatency || 0)) * FPS;
     } else {
@@ -120,7 +126,7 @@ class Player {
       }
       const frame = Math.max(direction === 1 ? from : 0, now);
       this.loadAhead(frame, direction);
-      if (frame !== this.frame) { this.frame = frame; this.tell(); }
+      if (frame !== this.frame) { this.frame = frame; this.tell(); if (Math.abs(frame - this.tidied) > 10) this.letGo(frame); }
       // If any layer is late, the last complete picture stays. Layers are never shown out of step with each other.
       this.draw(frame);
       requestAnimationFrame(step);
@@ -162,7 +168,11 @@ class Player {
       image = fetch(`${this.address(mediaId)}/image.webp`)
         .then((reply) => (reply.ok ? reply.blob() : Promise.reject(new Error("missing"))))
         .then((blob) => createImageBitmap(blob))
-        .then((bitmap) => { this.readyImages.set(mediaId, bitmap); return bitmap; })
+        .then((bitmap) => {
+          if (this.images.get(mediaId) !== image) { bitmap.close(); return null; } // No longer wanted.
+          this.readyImages.set(mediaId, bitmap);
+          return bitmap;
+        })
         .catch(() => { this.images.delete(mediaId); return null; });
       this.images.set(mediaId, image);
     }
@@ -173,6 +183,16 @@ class Player {
     const last = Math.min(frame, totalFrames(this.project) - 1);
     return Promise.all(this.visible(frame).map(({ clip, media }) =>
       media.kind === "image" ? this.image(media.id) : this.video(clip).load(clip.in + last - clip.start).catch(() => {})));
+  }
+
+  /** Lets go of clips that are not near the playhead. Otherwise a long project would fill the laptop's memory. */
+  private letGo(frame: number) {
+    this.tidied = frame;
+    const near = new Set<string>(), pictures = new Set<string>();
+    for (const track of this.project?.tracks ?? []) for (const clip of track.clips)
+      if (track.kind === "video" && clip.start <= frame + 45 && clipEnd(clip) >= frame - 45) { near.add(clip.id); pictures.add(clip.mediaId); }
+    for (const [id, video] of this.videos) if (!near.has(id)) { video.close(); this.videos.delete(id); }
+    for (const id of this.images.keys()) if (!pictures.has(id)) { this.readyImages.get(id)?.close(); this.readyImages.delete(id); this.images.delete(id); }
   }
 
   private loadAhead(frame: number, direction: Direction) {
@@ -205,6 +225,7 @@ class Player {
   /** Shows the current frame while paused. */
   async show() {
     const drawing = ++this.drawing;
+    if (!this.playing) this.letGo(this.frame);
     for (let tries = 0; tries < 3; tries++) {
       await this.load(this.frame);
       if (drawing !== this.drawing || this.playing) return;

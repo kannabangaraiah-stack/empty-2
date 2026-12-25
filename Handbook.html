@@ -48,7 +48,7 @@ winget install -e --id Git.Git</code></pre></li>
   <li>Close the Terminal window.</li>
 </ol>
 <p>If it says <b>winget is not recognised</b>, download the tools from their own websites instead:
-<a href="https://www.python.org/downloads/">Python</a> (tick "Add python.exe to PATH" if it asks),
+<a href="https://www.python.org/downloads/">Python</a> (if the installer shows a box about adding Python to PATH, tick it),
 <a href="https://nodejs.org/en/download">Node.js</a>,
 <a href="https://ffmpeg.org/download.html">FFmpeg</a> and
 <a href="https://git-scm.com/downloads">Git</a>. FFmpeg is the fiddly one: after unzipping it, its <code>bin</code> folder must be added to the Windows PATH. If you get stuck there, ask Claude for help.</p>
@@ -81,9 +81,9 @@ winget install -e --id Git.Git</code></pre></li>
 
 <h2 id="import">Importing files</h2>
 <ul>
-  <li><b>Import</b> uses your files where they are. If you later move or rename one, the Library says "Original not found". Press <b>Find file</b> and choose it again.</li>
+  <li><b>Import</b> uses your files where they are. If you later move or rename one, the Library says "Original not found". Press <b>Find file</b> and choose it again. If you change one with another program, refresh the editor so it reads the file again.</li>
   <li><b>Dragging files in</b> puts a copy inside the project's <code>media</code> folder, because a browser never tells the editor where a dragged file came from. This uses more disk space. For big videos, Import is better.</li>
-  <li>Most videos, photos and sounds work, including iPhone videos and HEIC photos, and WhatsApp voice notes (.opus, .ogg, .aac, .m4a, .mp3 and .wav).</li>
+  <li>Most videos, photos and sounds work, including iPhone videos, HEIC photos, WhatsApp voice notes (.opus and .ogg) and other sound files (.aac, .m4a, .mp3 and .wav).</li>
   <li>The editor makes a small copy of each file so that playing is smooth. The finished video always uses your originals.</li>
 </ul>
 
@@ -91,7 +91,9 @@ winget install -e --id Git.Git</code></pre></li>
 <ul>
   <li><b>Tracks:</b> pictures on Video 3 are in front of Video 2, and Video 2 is in front of Video 1. All sounds are mixed together.</li>
   <li><b>Move:</b> drag a clip. It can go to another track of the same kind. Esc cancels the drag.</li>
-  <li><b>Trim:</b> drag the left or right edge of a clip.</li>
+  <li><b>Trim:</b> drag the left or right edge of a clip. Or move the playhead and press <b>Trim start</b> or <b>Trim end</b>.</li>
+  <li><b>Close a gap:</b> click the empty space between two clips and press <b>Delete + close gap</b>, or right-click it.</li>
+  <li><b>Split</b> cuts the selected clip. With nothing selected (press Esc), it cuts everything under the playhead.</li>
   <li><b>A video's own sound</b> is a separate clip on an Audio track, linked to the video. They move, split and delete together. <b>Unlink sound</b> separates them.</li>
   <li><b>Select several:</b> hold Ctrl or Shift and click.</li>
   <li><b>Snapping:</b> clips jump to nearby edges, markers and the playhead. Turn it off with the button, or hold Alt while dragging.</li>
@@ -102,7 +104,7 @@ winget install -e --id Git.Git</code></pre></li>
 
 <h2 id="export">Exporting</h2>
 <ul>
-  <li>The finished video is 1080 x 1920, 30 frames a second, MP4 (H.264 picture, AAC sound). This suits Instagram and YouTube.</li>
+  <li>The finished video is 1080 x 1920, 30 frames a second, MP4 (H.264 picture, AAC sound). Instagram and YouTube both accept this kind of file.</li>
   <li>It is saved in the project's <code>exports</code> folder, unless you choose another one in Settings.</li>
   <li>It never replaces an earlier video. A second export is called "name (2)".</li>
   <li>You can keep editing while it runs. Those changes go into the next export.</li>

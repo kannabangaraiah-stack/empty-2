@@ -126,6 +126,11 @@ export function addMedia(project: Project, mediaId: string, trackId: string | nu
       note = `Added ${media.name} without its sound, because no Audio track is free there.`;
     }
   }
+  if (track.kind === "video") {
+    const inFront = project.tracks.slice(project.tracks.indexOf(track) + 1)
+      .find((t) => t.kind === "video" && !t.hidden && !isFree(t, clip.start, length, new Set()));
+    if (inFront) note += ` ${inFront.name} is in front of it.`;
+  }
   return { project: put(project, pieces, 0), select: pieces.map((p) => p.clip.id), note };
 }
 
@@ -194,10 +199,11 @@ export function trimClip(project: Project, id: string, edge: "start" | "end", fr
 
 const crosses = (clip: Clip, frame: number) => clip.start < frame && frame < clipEnd(clip);
 
-/** Splits the selected clips at a frame. With nothing selected there, splits everything under the playhead. */
+/** Splits the selected clips at a frame. With nothing selected, splits everything there. */
 export function splitClips(project: Project, selected: string[], frame: number): Changed {
   const under = project.tracks.filter((t) => !t.locked).flatMap((t) => t.clips).filter((c) => crosses(c, frame)).map((c) => c.id);
   const wanted = selected.filter((id) => { const f = findClip(project, id); return f && crosses(f.clip, frame); });
+  if (selected.length && !wanted.length) throw new Refusal("The playhead is not over the selected clip. Move it there, or press Esc to split without selecting.");
   const ids = new Set((wanted.length ? withLinks(project, wanted) : under).filter((id) => crosses(findClip(project, id)!.clip, frame)));
   if (!ids.size) throw new Refusal("Move the playhead over a clip first. Then split.");
   refuseLocked(project, ids);
@@ -242,6 +248,28 @@ export function deleteAndClose(project: Project, ids: string[]): Changed {
       else if (closed) pull.set(clip.id, closed);
     }
   }
+  return pullBack(project, gone, pull);
+}
+
+/** The empty stretch around a frame on a track. Null if a clip is there, or if nothing follows it. */
+export function findGap(project: Project, trackId: string, frame: number): { start: number; length: number } | null {
+  const clips = project.tracks.find((t) => t.id === trackId)?.clips ?? [];
+  const next = clips.find((c) => c.start > frame);
+  if (!next || clips.some((c) => c.start <= frame && frame < clipEnd(c))) return null;
+  const start = Math.max(0, ...clips.filter((c) => clipEnd(c) <= frame).map(clipEnd));
+  return { start, length: next.start - start };
+}
+
+/** Pulls everything after a gap back to close it. */
+export function closeGap(project: Project, trackId: string, frame: number): Changed {
+  const gap = findGap(project, trackId, frame);
+  if (!gap) return { project, select: [] };
+  const later = project.tracks.find((t) => t.id === trackId)!.clips.filter((c) => c.start > frame);
+  return pullBack(project, new Set(), new Map(later.map((c) => [c.id, gap.length])));
+}
+
+/** Removes some clips and moves others earlier, together with their linked partners. */
+function pullBack(project: Project, gone: Set<string>, pull: Map<string, number>): Changed {
   for (const [id, by] of [...pull]) for (const partner of withLinks(project, [id])) pull.set(partner, Math.max(by, pull.get(partner) ?? 0));
   for (const [id, by] of [...pull]) for (const partner of withLinks(project, [id])) pull.set(partner, Math.max(by, pull.get(partner) ?? 0));
   refuseLocked(project, pull.keys());

@@ -208,6 +208,32 @@ def check_and_upgrade(data: Any) -> Json:
         raise ProjectError("The project file is damaged or incomplete.", 422) from error
 
 
+def patiently(action: Callable[[], Any]) -> None:
+    """Windows: a virus scanner may hold a new file for a moment, so try again a few times."""
+    for attempt in range(7):
+        try:
+            action()
+            return
+        except PermissionError:
+            if attempt == 6:
+                raise
+            time.sleep(0.05 * 2**attempt)
+
+
+def place_new(finished: Path, folder: Path, stem: str, suffix: str) -> Path:
+    """Gives a finished file its real name. If that name is taken, adds a number. Never replaces anything."""
+    for n in range(1, 10_000):
+        target = folder / (f"{stem}{suffix}" if n == 1 else f"{stem} ({n}){suffix}")
+        if target.exists():
+            continue
+        try:
+            patiently(lambda: finished.rename(target))
+            return target
+        except FileExistsError:  # Someone else took the name just now.
+            continue
+    raise ProjectError("There are too many files with this name in the folder.")
+
+
 def write_safely(target: Path, data: bytes) -> None:
     """Write a complete new file first, then swap it in. A crash leaves the old or new file, never half of one."""
     temporary = target.with_name(f"{target.name}.{uuid4().hex}.tmp")
@@ -216,14 +242,7 @@ def write_safely(target: Path, data: bytes) -> None:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(temporary, target)
-                return
-            except PermissionError:  # Windows: a virus scanner may hold the file for a moment.
-                if attempt == 5:
-                    raise
-                time.sleep(0.05 * 2**attempt)
+        patiently(lambda: os.replace(temporary, target))
     finally:
         temporary.unlink(missing_ok=True)
 

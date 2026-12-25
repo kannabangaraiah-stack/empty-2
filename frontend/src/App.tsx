@@ -105,15 +105,20 @@ function Time({ total }: { total: number }) {
 
 /** Clicking an empty area, or a button that then disappears, must not leave the keyboard with nowhere to go. */
 function keepFocus() {
-  const check = () => setTimeout(() => {
+  const check = (e: Event) => setTimeout(() => {
     const { project, dialog, question, menu } = getState();
-    if (project && !dialog && !question && !menu && document.hasFocus() && document.activeElement === document.body)
+    const now = document.activeElement;
+    // After a mouse click on a button or slider the timeline gets the keyboard back. So Space plays, instead of pressing
+    // the same button again. Pressing a button with the keyboard has detail 0, and leaves the keyboard where it is.
+    const pressed = e instanceof MouseEvent && e.detail > 0
+      && now?.matches("button:not([role=tab]), input[type=range], input[type=radio]") && !now.closest(".timeline");
+    if (project && !dialog && !question && !menu && document.hasFocus() && (now === document.body || pressed))
       document.querySelector<HTMLElement>(".tracks")?.focus({ preventScroll: true });
   });
   // Esc lets go of whatever is selected.
   const escape = (e: globalThis.KeyboardEvent) => {
-    const { dialog, question, menu, selection, track, marker } = getState();
-    if (e.key === "Escape" && !dialog && !question && !menu && (selection.length || track || marker)) set({ selection: [], track: null, marker: null });
+    const { dialog, question, menu, selection, track, marker, gap } = getState();
+    if (e.key === "Escape" && !dialog && !question && !menu && (selection.length || track || marker || gap)) set({ selection: [], track: null, gap: null, marker: null });
   };
   document.addEventListener("focusout", check);
   document.addEventListener("click", check);
@@ -200,22 +205,24 @@ function StatusLine({ state }: { state: State }) {
   );
 }
 
-function selected({ project, selection, track, marker }: State): string {
+function selected({ project, selection, track, marker, gap }: State): string {
   if (!project) return "nothing";
   const clips = selection.map((id) => findClip(project, id)?.clip).filter((c) => c !== undefined);
   const items = new Set(clips.map((c) => c.link ?? c.id)).size;
   if (items === 1) return findMedia(project, clips[0].mediaId)?.name ?? "a clip";
   if (items) return `${items} clips`;
   if (track) return project.tracks.find((t) => t.id === track)?.name ?? "nothing";
+  if (gap) return "an empty space";
   const mark = project.markers.find((m) => m.id === marker);
   return mark ? `marker at ${timeText(mark.frame)}` : "nothing";
 }
 
 /** The most likely next step. */
-function next({ project, selection, marker }: State): string {
+function next({ project, selection, marker, gap }: State): string {
   if (!project) return `Next: make a project (${shortcutFor("project.new")}) or open one (${shortcutFor("project.open")}).`;
   if (!project.media.length) return `Next: import videos, photos or sounds (${shortcutFor("media.import")}).`;
   if (!totalFrames(project)) return "Next: drag a file onto the timeline, or press its Add button.";
+  if (gap) return `Next: close the gap (${shortcutFor("clip.delete")}).`;
   if (marker) return "Next: write a note on the right.";
   if (selection.length) return `Next: split at the playhead (${shortcutFor("clip.split")}) or delete (${shortcutFor("clip.delete")}).`;
   return `Next: play (${shortcutFor("playback.toggle")}), or click a clip to change it.`;

@@ -32,7 +32,7 @@ export class Server {
 export const test = base.extend<{ server: Server; editor: Page; allowErrors: { value: boolean } }>({
   allowErrors: async ({}, use) => use({ value: false }),
   server: async ({}, use, info) => {
-    const server = new Server(9100 + info.parallelIndex);
+    const server = new Server(Number(process.env.TEST_PORT ?? 9100) + info.parallelIndex);
     await server.start();
     await use(server);
     await server.crash();

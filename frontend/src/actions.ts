@@ -14,7 +14,7 @@ import {
   undo, type State,
 } from "./store";
 import {
-  addMarker, addMedia, changeClips, changeTrack, copyClips, cuts, deleteAndClose, deleteClips, duplicateClips, findClip, moveClips,
+  addMarker, addMedia, changeClips, changeTrack, closeGap, copyClips, cuts, deleteAndClose, deleteClips, duplicateClips, findClip, moveClips,
   pasteClips, Refusal, splitClips, trimClip, withLinks, type Changed, type Clipboard,
 } from "./timeline";
 
@@ -25,6 +25,8 @@ import {
  */
 interface Action {
   label: string;
+  /** For a menu, when the word depends on the state, such as Mute and Unmute. */
+  labelNow?: (state: State) => string;
   tip: string;
   icon: LucideIcon;
   /** Shown to the user. The first one is the main one. "Ctrl" also works as Cmd on a Mac. */
@@ -151,7 +153,12 @@ export const ACTIONS = define({
     label: "Add", tip: "Put this on the timeline at the playhead. If that spot is taken, it goes after the last clip.", icon: ListPlus,
     blocked: needsProject,
     run: ({ id, track = null, frame = player.frame }: { id: string; track?: string | null; frame?: number }) =>
-      apply((p) => addMedia(p, id, track, frame)),
+      {
+        apply((p) => addMedia(p, id, track, frame));
+        // It may have landed on a track that is out of view.
+        const added = getState().selection[0];
+        requestAnimationFrame(() => document.querySelector(`[data-clip="${added}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+      },
   },
   "media.find": {
     label: "Find file", tip: "Show the editor where this file is now, if you moved or renamed it.", icon: Search, blocked: needsProject,
@@ -202,11 +209,11 @@ export const ACTIONS = define({
   // ---- Editing clips. Each works on the selected clips unless told which ones. ----
   "clip.select": {
     label: "Select", tip: "Select these clips.", icon: MousePointerClick, blocked: needsProject,
-    run: ({ ids }: { ids: string[] }) => set({ selection: ids, track: null, marker: null }),
+    run: ({ ids }: { ids: string[] }) => set({ selection: ids, track: null, gap: null, marker: null }),
   },
   "clip.selectAll": {
     label: "Select all", tip: "Select every clip on the timeline.", icon: MousePointerClick, shortcuts: ["Ctrl + A"], area: "editing", blocked: needsClips,
-    run: () => set({ selection: getState().project!.tracks.flatMap((t) => t.clips.map((c) => c.id)), track: null, marker: null }),
+    run: () => set({ selection: getState().project!.tracks.flatMap((t) => t.clips.map((c) => c.id)), track: null, gap: null, marker: null }),
   },
   "clip.previous": { label: "Select previous clip", tip: "Select the clip before this one.", icon: ChevronLeft, shortcuts: [","], area: "editing", repeats: true, blocked: needsClips, run: () => selectNext(-1) },
   "clip.next": { label: "Select next clip", tip: "Select the clip after this one.", icon: ChevronRight, shortcuts: ["."], area: "editing", repeats: true, blocked: needsClips, run: () => selectNext(1) },
@@ -216,13 +223,19 @@ export const ACTIONS = define({
   },
   "clip.delete": {
     label: "Delete", tip: "Delete what is selected, and leave a gap.", icon: Trash2, shortcuts: ["Delete", "Backspace"], area: "editing",
-    blocked: (s) => (s.marker ? null : needsSelection(s)),
-    run: (): unknown => (getState().marker ? run("marker.delete") : apply((p) => deleteClips(p, getState().selection), "Deleted. Undo brings it back.")),
+    blocked: (s) => (s.marker || s.gap ? null : needsSelection(s)),
+    run: (): unknown => getState().gap ? run("gap.close") : (getState().marker ? run("marker.delete") : apply((p) => deleteClips(p, getState().selection), "Deleted. Undo brings it back.")),
   },
   "clip.deleteAndClose": {
     label: "Delete + close gap", tip: "Delete what is selected, and pull later clips back to close the gap.", icon: FoldHorizontal,
-    shortcuts: ["Shift + Delete", "Shift + Backspace"], area: "editing", blocked: needsSelection,
-    run: () => apply((p) => deleteAndClose(p, getState().selection), "Deleted, and closed the gap."),
+    shortcuts: ["Shift + Delete", "Shift + Backspace"], area: "editing",
+    blocked: (s) => (s.gap ? null : needsSelection(s)),
+    run: (): unknown => (getState().gap ? run("gap.close") : apply((p) => deleteAndClose(p, getState().selection), "Deleted, and closed the gap.")),
+  },
+  "gap.close": {
+    label: "Close this gap", tip: "Pull later clips on this track back to close the empty space.", icon: FoldHorizontal,
+    blocked: (s) => (s.gap ? null : "Click an empty space between clips first."),
+    run: () => { const { track, frame } = getState().gap!; apply((p) => closeGap(p, track, frame), "Closed the gap."); },
   },
   "clip.copy": {
     label: "Copy", tip: "Copy the selected clips.", icon: Copy, shortcuts: ["Ctrl + C"], area: "editing", blocked: needsSelection,
@@ -260,11 +273,11 @@ export const ACTIONS = define({
   "clip.trackUp": { label: "Move up a track", tip: "Move the selected clips to the track above.", icon: ArrowUp, shortcuts: ["Alt + Up"], ...moving, run: () => nudge(0, -1) },
   "clip.trackDown": { label: "Move down a track", tip: "Move the selected clips to the track below.", icon: ArrowDown, shortcuts: ["Alt + Down"], ...moving, run: () => nudge(0, 1) },
   "clip.trimStart": {
-    label: "Start here", tip: "Move the start of the selected clips to the playhead.", icon: ArrowRightFromLine, shortcuts: ["["], area: "editing", blocked: needsSelection,
+    label: "Trim start", tip: "Cut off everything before the playhead in the selected clip.", icon: ArrowRightFromLine, shortcuts: ["["], area: "editing", blocked: needsSelection,
     run: () => trimToPlayhead("start"),
   },
   "clip.trimEnd": {
-    label: "End here", tip: "Move the end of the selected clips to the playhead.", icon: ArrowLeftFromLine, shortcuts: ["]"], area: "editing", blocked: needsSelection,
+    label: "Trim end", tip: "Cut off everything after the playhead in the selected clip.", icon: ArrowLeftFromLine, shortcuts: ["]"], area: "editing", blocked: needsSelection,
     run: () => trimToPlayhead("end"),
   },
   "clip.fit": {
@@ -283,10 +296,10 @@ export const ACTIONS = define({
     },
   },
   "clip.toggleSound": {
-    label: "Mute sound", tip: "Turn the sound of the selected clips off or on.", icon: VolumeX, blocked: (s) => needsSelection(s) ?? (soundsOf(s).length ? null : "This clip has no sound linked to it."),
+    label: "Mute sound", labelNow: (s) => (soundIsOff(s) ? "Unmute sound" : "Mute sound"), tip: "Turn the sound of the selected clips off or on.", icon: VolumeX, blocked: (s) => needsSelection(s) ?? (soundsOf(s).length ? null : "This clip has no sound linked to it."),
     run: () => {
       const ids = soundsOf(getState());
-      const muted = !ids.every((id) => findClip(getState().project!, id)!.clip.muted);
+      const muted = !soundIsOff(getState());
       edit((p) => changeClips(p, ids, { muted }));
       say(muted ? "Its sound is off." : "Its sound is on.");
     },
@@ -295,8 +308,11 @@ export const ACTIONS = define({
     label: "Unlink sound", tip: "Separate a video from its own sound, so that each can be moved alone.", icon: Unlink,
     blocked: (s) => needsSelection(s) ?? (s.selection.some((id) => findClip(s.project!, id)?.clip.link) ? null : "This clip is not linked to another."),
     run: () => {
-      const ids = withLinks(getState().project!, getState().selection);
-      edit((p) => changeClips(p, ids, { link: null }));
+      const { project, selection } = getState();
+      const ids = withLinks(project!, selection);
+      // Select only the picture, so that dragging it no longer takes the sound along.
+      const pictures = ids.filter((id) => findClip(project!, id)!.track.kind === "video");
+      edit((p) => changeClips(p, ids, { link: null }), { select: pictures.length ? pictures : ids });
       say("Unlinked. The video and its sound now move separately.");
     },
   },
@@ -304,7 +320,7 @@ export const ACTIONS = define({
   // ---- Tracks ----
   "track.select": {
     label: "Track settings", tip: "Show this track's volume and other controls on the right.", icon: SlidersHorizontal, blocked: needsProject,
-    run: ({ id }: { id: string }) => set({ track: id, selection: [], marker: null }),
+    run: ({ id }: { id: string }) => set({ track: id, selection: [], gap: null, marker: null }),
   },
   "track.mute": { label: "Mute", tip: "Silence this whole track, or bring its sound back.", icon: VolumeX, blocked: needsProject, run: ({ id }: { id: string }) => toggleTrack(id, "muted") },
   "track.solo": { label: "Solo", tip: "Hear only this track and other solo tracks. This also applies to the export.", icon: Headphones, blocked: needsProject, run: ({ id }: { id: string }) => toggleTrack(id, "solo") },
@@ -331,7 +347,7 @@ export const ACTIONS = define({
     run: () => {
       let id = "";
       edit((p) => { const added = addMarker(p, player.frame); id = added.id; return added.project; });
-      set({ marker: id, selection: [], track: null });
+      set({ marker: id, selection: [], gap: null, track: null });
       say(`Marker at ${timeText(player.frame)}. Add a note on the right.`);
     },
   },
@@ -339,7 +355,7 @@ export const ACTIONS = define({
     label: "Go to marker", tip: "Go to this marker and show its note.", icon: MapPin, blocked: needsProject,
     run: ({ id }: { id: string }) => {
       player.seek(getState().project!.markers.find((m) => m.id === id)!.frame);
-      set({ marker: id, selection: [], track: null });
+      set({ marker: id, selection: [], gap: null, track: null });
     },
   },
   "marker.note": {
@@ -391,6 +407,9 @@ function step(frames: number) {
 const nudge = (frames: number, rows: number) => {
   const { selection } = getState();
   edit((p) => moveClips(p, selection, frames, rows).project, { merge: `nudge ${selection}` });
+  const { clip, track } = findClip(getState().project!, selection[0])!;
+  say(`Now on ${track.name}, at ${timeText(clip.start, true)}.`);
+  showClip(selection[0]);
 };
 
 function trimToPlayhead(edge: "start" | "end") {
@@ -404,7 +423,7 @@ function trimToPlayhead(edge: "start" | "end") {
     }
     if (next === project) throw new Refusal("Move the playhead over the selected clip first.");
     return { project: next, select: selection };
-  });
+  }, "Trimmed.");
 }
 
 /** Steps through clips in time order, one linked pair at a time. */
@@ -415,14 +434,22 @@ function selectNext(direction: 1 | -1) {
     .filter((c) => !c.link || (!seen.has(c.link) && seen.add(c.link)));
   const now = order.findIndex((c) => withLinks(project!, [c.id]).some((id) => selection.includes(id)));
   const next = order[now < 0 ? (direction === 1 ? 0 : order.length - 1) : Math.max(0, Math.min(order.length - 1, now + direction))];
-  set({ selection: withLinks(project!, [next.id]), track: null, marker: null });
+  set({ selection: withLinks(project!, [next.id]), track: null, gap: null, marker: null });
   say(`Selected ${findMedia(project!, next.mediaId)?.name}, at ${timeText(next.start)}.`);
-  document.querySelector<HTMLElement>(`[data-clip="${next.id}"]`)?.focus();
+  showClip(next.id);
+}
+
+/** Scrolls to a clip and gives it the keyboard, once it has been drawn. */
+function showClip(id: string) {
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-clip="${id}"]`)?.focus());
 }
 
 /** The sound clips that the selection controls: selected sounds, and the sound linked to a selected video. */
 export const soundsOf = ({ project, selection }: State) =>
   project ? withLinks(project, selection).filter((id) => { const f = findClip(project, id); return f && isSound(f.track); }) : [];
+
+/** True if all sounds of the selection are muted. */
+export const soundIsOff = (s: State) => { const ids = soundsOf(s); return ids.length > 0 && ids.every((id) => findClip(s.project!, id)!.clip.muted); };
 
 function toggleTrack(id: string, control: "muted" | "solo" | "hidden" | "locked") {
   const track = getState().project!.tracks.find((t) => t.id === id)!;

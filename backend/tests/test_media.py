@@ -1,6 +1,7 @@
 """Files as phones and WhatsApp really make them: turned, uneven, HDR, HEIC, odd sample rates."""
 
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 
@@ -32,7 +33,6 @@ def pictures(folder: Path) -> numpy.ndarray:
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", folder / "video.ivf", "-pix_fmt", "gray", "-f", "rawvideo", "-"], check=True, capture_output=True
     ).stdout
-    import json
     contents = json.loads((folder / "video.json").read_text())
     return numpy.frombuffer(raw, numpy.uint8).reshape(-1, contents["height"], contents["width"])
 
@@ -190,3 +190,72 @@ def test_missing_original_is_explained(tmp_path):
     source.rename(tmp_path / "moved.mp4")
     with pytest.raises(ProjectError, match="tall.mp4 could not be found"):
         Export(project, folder, tmp_path / "out.mp4", folder / "cache" / "x", Work(), lambda p: None).run()
+
+
+def test_camcorder_files_export_the_same_pictures_and_keep_sound_in_time(tmp_path):
+    """These files have a clock that starts anywhere, streams that start apart, and few places to jump to."""
+    plain = make(tmp_path / "plain.mp4", frames=150)
+    source = tmp_path / "camera.mts"
+    ffmpeg("-i", plain, "-itsoffset", "0.5", "-i", plain, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-g", 300,
+           "-c:a", "aac", "-muxdelay", 0, "-output_ts_offset", 7, tmp_path / "camera.mts")
+    project, folder = project_with(ProjectStore(tmp_path / "p"), [source], {"video-1": [clip(1, 0, 30, 95)], "audio-1": [clip(2, 0, 100, 0)]})
+    target = tmp_path / "out.mp4"
+    Export(project, folder, target, folder / "cache" / "x", Work(), lambda p: None).run()
+    report = inspect_export(str(target))
+    assert report["back"][:30] == list(range(95, 125))
+    assert abs(report["beepStarts"][0] - 60) < 1.1, report["beepStarts"]  # Frame 45, and half a second later.
+
+
+def test_hdr_without_full_colour_information_still_works(tmp_path):
+    ffmpeg("-f", "lavfi", "-i", "color=c=0x808080:s=1920x1080:r=30:d=0.3,format=yuv420p10le", "-c:v", "libx265", "-x265-params", "log-level=error",
+           "-color_trc", "arib-std-b67", tmp_path / "hdr.mov")
+    _, folder = prepared(tmp_path / "hdr.mov", tmp_path / "out")
+    assert 70 < pictures(folder)[3].mean() < 200
+
+
+def test_a_single_picture_video_and_odd_folder_names(tmp_path):
+    source = make(tmp_path / "one.mp4", frames=1)
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (300, 500), (0, 200, 0)).save(photo)
+    store = ProjectStore(tmp_path / "p")
+    made = store.create("99%d img 100%done")
+    folder = store.root / made["folder"]
+    project = made["project"]
+    for n, file in enumerate([source, photo]):
+        facts, _ = prepared(file, folder / "cache" / f"m{n}")
+        project["media"].append({"id": f"m{n}", "name": file.name, "path": str(file), "pathKind": "absolute", **facts})
+    project["tracks"][1]["clips"] = [clip(1, 0, 1), clip(2, 1, 5, media="m1")]
+    store.save(made["folder"], project, 1, "test", False)
+    project = store.open(made["folder"])["project"]
+    Export(project, folder, tmp_path / "out.mp4", folder / "cache" / "x", Work(), lambda p: None).run()
+    assert inspect_export(str(tmp_path / "out.mp4"))["frames"] == 6
+
+
+def test_a_changed_original_is_noticed(tmp_path):
+    from backend.jobs import media_state
+    from backend.media import stamp
+    source = make(tmp_path / "tall.mp4", frames=30)
+    project, folder = project_with(ProjectStore(tmp_path / "p"), [source], {"video-1": [clip(1, 0, 30)]})
+    (folder / "cache" / "m0" / "source.json").write_text(json.dumps(stamp(source)))
+    assert media_state(project, folder)[0]["ready"] is True
+    make(source, frames=10)
+    assert media_state(project, folder)[0]["ready"] is False
+    with pytest.raises(ProjectError, match="was changed"):
+        Export(project, folder, tmp_path / "out.mp4", folder / "cache" / "x", Work(), lambda p: None).run()
+
+
+def test_a_replacement_without_sound_exports_silence(tmp_path):
+    source = make(tmp_path / "tall.mp4", frames=30)
+    project, folder = project_with(ProjectStore(tmp_path / "p"), [source], {"video-1": [clip(1, 0, 30)], "audio-1": [clip(2, 0, 30)]})
+    ffmpeg("-i", source, "-an", "-c", "copy", tmp_path / "quiet.mp4")
+    (tmp_path / "quiet.mp4").replace(source)
+    Export(project, folder, tmp_path / "out.mp4", folder / "cache" / "x", Work(), lambda p: None).run()
+    assert inspect_export(str(tmp_path / "out.mp4"))["beepStarts"] == []
+
+
+def test_finished_files_never_replace_others(tmp_path):
+    from backend.projects import place_new
+    (tmp_path / "a.mp4").write_text("precious")
+    (tmp_path / "x.part").write_text("new")
+    assert place_new(tmp_path / "x.part", tmp_path, "a", ".mp4").name == "a (2).mp4"
+    assert (tmp_path / "a.mp4").read_text() == "precious"

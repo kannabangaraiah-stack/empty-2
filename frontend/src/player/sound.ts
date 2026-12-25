@@ -121,6 +121,4 @@ export class Sound {
     this.gains.forEach((node) => node.disconnect());
     this.gains.clear();
   }
-
-  close() { this.stop(); void this.context.close(); }
 }

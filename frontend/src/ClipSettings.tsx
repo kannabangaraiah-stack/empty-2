@@ -1,5 +1,6 @@
-import { CircleAlert, CircleCheck, LoaderCircle, SlidersHorizontal } from "lucide-react";
-import { run, soundsOf, type ActionName } from "./actions";
+import { CircleAlert, CircleCheck, LoaderCircle, SlidersHorizontal, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { run, soundIsOff, soundsOf, type ActionName } from "./actions";
 import { exportJob } from "./jobs";
 import { clipEnd, findMedia, isSound, timeText, type Fit } from "./project";
 import { useEditor } from "./store";
@@ -19,8 +20,11 @@ export function ClipSettings() {
         <p className="hint">{project?.media.length ? "Click a clip to change it. Click a track's name for its volume." : "Add something to the timeline, then click it to see its settings here."}</p>
       </div>
     )];
+  // A newly chosen clip starts at the top of the panel, where its name is.
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => { panel.current!.scrollTop = 0; }, [selection, track, marker]);
   return (
-    <aside className="panel settings" aria-labelledby="settings-title">
+    <aside className="panel settings" aria-labelledby="settings-title" ref={panel}>
       <ExportCard />
       <h2 id="settings-title">{title}</h2>
       {content}
@@ -55,20 +59,21 @@ function Clips() {
   const lead = pictures[0] ?? found[0];
   const media = findMedia(project, lead.clip.mediaId);
   const items = new Set(found.map((f) => f.clip.link ?? f.clip.id)).size;
-  const muted = sounds.length > 0 && sounds.every((c) => c.muted);
+  const muted = soundIsOff(state);
   return (
     <div className="fields">
       <p className="media-name" title={media?.name}>{items > 1 ? `${items} clips` : media?.name}</p>
       {items === 1 && (
         <p className="hint">
           {lead.track.name}{sounds.length > 0 && lead.track.kind === "video" && ", with its own sound"}<br />
-          From {timeText(lead.clip.start)} to {timeText(clipEnd(lead.clip))}, lasts {timeText(lead.clip.length)}
+          From {timeText(lead.clip.start, true)} to {timeText(clipEnd(lead.clip), true)}<br />
+          Lasts {timeText(lead.clip.length, true)}
         </p>
       )}
       {sounds.length > 0 ? (
         <>
           <Volume name="clip.volume" value={sounds[0].volume} label="Volume" />
-          <ToolButton name="clip.toggleSound" pressed={muted} label={pictures.length ? "Mute its sound" : "Mute"} />
+          <ToolButton name="clip.toggleSound" icon={muted ? Volume2 : VolumeX} label={`${muted ? "Unmute" : "Mute"}${pictures.length ? " its sound" : ""}`} />
         </>
       ) : <p className="hint">{media?.kind === "image" ? "A photo has no sound." : "No sound is linked to this clip."}</p>}
       {found.some((f) => f.clip.link) && <ToolButton name="clip.unlink" />}
@@ -115,7 +120,7 @@ function MarkerPanel({ id }: { id: string }) {
   if (!marker) return null;
   return (
     <div className="fields">
-      <p>At {timeText(marker.frame)}</p>
+      <p>At {timeText(marker.frame, true)}</p>
       <label className="field">
         <span>Note</span>
         <input value={marker.note} maxLength={500} placeholder="For example: beat drops here" autoComplete="off"
@@ -127,8 +132,8 @@ function MarkerPanel({ id }: { id: string }) {
 }
 
 const megabytes = (bytes = 0) => (bytes < 1e6 ? `${Math.ceil(bytes / 1000)} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
-const left = (seconds: number | null) =>
-  seconds === null ? "Working out the time left" : seconds < 60 ? `About ${Math.max(1, seconds)} seconds left` : `About ${Math.round(seconds / 60)} min left`;
+const left = (seconds: number | null, progress: number) =>
+  progress > 0.98 ? "Finishing" : seconds === null ? "Working out the time left" : seconds < 60 ? seconds < 2 ? "About 1 second left" : `About ${seconds} seconds left` : `About ${Math.round(seconds / 60)} min left`;
 
 /** The export runs in the background, so this is a small card and not a window in the way. */
 function ExportCard() {
@@ -142,7 +147,7 @@ function ExportCard() {
         <>
           <p><LoaderCircle size={16} aria-hidden /> Exporting, {percent}%</p>
           <progress value={job.progress} aria-label="Export progress" />
-          <p className="hint">{left(job.secondsLeft)}. You can keep editing. Those changes go into the next export.</p>
+          <p className="hint">{left(job.secondsLeft, job.progress)}. You can keep editing. Those changes go into the next export.</p>
           <div className="buttons"><ToolButton name="job.cancel" input={input} aria="Cancel export" /></div>
         </>
       )}
@@ -150,7 +155,7 @@ function ExportCard() {
         <>
           <p><CircleCheck size={16} aria-hidden /> Export finished</p>
           <p className="file">{job.result.name}</p>
-          <p className="hint">{megabytes(job.result.bytes)}</p>
+          <p className="hint">{megabytes(job.result.bytes)}, in {job.result.file?.replace(/[\\/][^\\/]*$/, "")}</p>
           <div className="buttons">
             <ToolButton name="export.show" input={input} primary />
             <ToolButton name="job.dismiss" input={input} aria="Close export message" />

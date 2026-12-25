@@ -56,7 +56,7 @@ function Dialog({ title, describedBy, children }: { title: string; describedBy?:
   return (
     <dialog ref={ref} aria-labelledby="dialog-title" aria-describedby={describedBy} onCancel={(e) => { e.preventDefault(); close(); }}
       // Browsers let a second Esc skip onCancel, so Esc is handled here as well.
-      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); close(); } }}>
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } }}>
       <h2 id="dialog-title">{title}</h2>
       {children}
     </dialog>
@@ -188,7 +188,7 @@ function SettingsDialog() {
   return (
     <Dialog title="Settings">
       <div className="setting">
-        <span id="ui-size">Size of the editor: {uiSize}%</span>
+        <span id="ui-size" role="status">Size of the editor: {uiSize}%</span>
         <div className="buttons" role="group" aria-labelledby="ui-size">
           <PlainButton icon={Minus} label="Smaller" tip="Make everything smaller." reason={uiSize <= 90 ? "This is the smallest size." : null}
             onClick={() => uiSize > 90 && change({ uiSize: uiSize - 10 })} />
@@ -221,8 +221,8 @@ function SettingsDialog() {
 const FULL_NAMES: Partial<Record<ActionName, string>> = {
   "playback.toggle": "Play or pause", "playback.previousFrame": "Back one frame", "playback.nextFrame": "Forward one frame",
   "playback.previousCut": "Previous cut", "playback.nextCut": "Next cut", "playback.start": "Jump to the beginning", "playback.end": "Jump to the end",
-  "clip.deleteAndClose": "Delete and close gap", "clip.cut": "Cut out (then paste)", "clip.trimStart": "Move clip's start to the playhead",
-  "clip.trimEnd": "Move clip's end to the playhead", "timeline.snapping": "Snapping on or off", "timeline.fit": "Fit the whole video on the timeline",
+  "clip.deleteAndClose": "Delete and close gap", "clip.cut": "Cut out (then paste)", "clip.trimStart": "Trim the start to the playhead",
+  "clip.trimEnd": "Trim the end to the playhead", "timeline.snapping": "Snapping on or off", "timeline.fit": "Fit the whole video on the timeline",
   "marker.add": "Add a marker",
 };
 

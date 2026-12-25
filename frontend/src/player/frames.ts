@@ -10,7 +10,7 @@ type Group = { frames: Promise<ImageBitmap[]>; ready: ImageBitmap[] | null; used
 
 const FILE_HEADER = 32;
 const FRAME_HEADER = 12;
-const KEEP_GROUPS = 5; // Groups of 10 pictures. Enough to play either way without holding much memory.
+const KEEP_GROUPS = 4; // Groups of 10 pictures: the one playing and the next three. Each picture takes about 2 MB of memory.
 
 export class VideoFrames {
   private contents: Promise<Contents & { offsets: number[] }>;

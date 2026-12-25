@@ -23,7 +23,8 @@ from pydantic import BaseModel
 from .computer import Settings, pick, show_in_folder
 from .jobs import Jobs, media_state
 from .locations import projects_folder
-from .projects import ProjectError, ProjectStore, folder_name_for
+from .media import check_type
+from .projects import ProjectError, ProjectStore, folder_name_for, place_new
 
 HOST = "127.0.0.1"  # This computer only. Never change this to 0.0.0.0.
 APP_FOLDER = Path(__file__).resolve().parent.parent
@@ -157,16 +158,13 @@ def create_app(root: Path) -> FastAPI:
         media.mkdir(exist_ok=True)
         plain = Path(name.replace("\\", "/")).name
         stem, suffix = folder_name_for(Path(plain).stem), "".join(ch for ch in Path(plain).suffix if ch.isalnum() or ch == ".")
-        unfinished = media / f"{uuid4().hex}.part"
+        check_type(Path(plain))  # Before copying anything.
+        unfinished = media / f"my-editor-{uuid4().hex}.part"
         try:
             with open(unfinished, "xb") as file:
                 async for piece in request.stream():
                     await run_in_threadpool(file.write, piece)
-            for n in range(1, 10_000):
-                target = media / (f"{stem}{suffix}" if n == 1 else f"{stem} ({n}){suffix}")
-                if not target.exists():
-                    break
-            unfinished.rename(target)
+            target = place_new(unfinished, media, stem, suffix)
         except ClientDisconnect:
             raise ProjectError("The file did not arrive completely.") from None
         finally:
@@ -175,8 +173,9 @@ def create_app(root: Path) -> FastAPI:
 
     @app.get("/api/projects/{folder}/media")
     def list_media_state(folder: str):
-        jobs.tidy(folder, store.path(folder))
-        return media_state(store.open(folder)["project"], store.path(folder))
+        project = store.open(folder)["project"]
+        jobs.tidy(folder, store.path(folder), {m["id"] for m in project["media"]})
+        return media_state(project, store.path(folder))
 
     @app.post("/api/projects/{folder}/media/{media_id}/prepare")
     def remake_previews(folder: str, media_id: str):

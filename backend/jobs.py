@@ -1,5 +1,6 @@
 """Long work that runs in the background, so the editor never freezes: imports and exports."""
 
+import json
 import logging
 import shutil
 import threading
@@ -11,8 +12,8 @@ from uuid import uuid4
 
 from .export import Clock, Export
 from .locations import media_reference
-from .media import inspect, prepare
-from .projects import Json, ProjectError
+from .media import has_changed, inspect, prepare, stamp
+from .projects import Json, ProjectError, patiently, place_new
 from .tools import Cancelled, Work
 
 log = logging.getLogger("my-editor")
@@ -28,6 +29,7 @@ class Job:
         self.work = Work()
         self.clock: Clock | None = None
         self.target: Path | None = None
+        self.media_id: str | None = None  # For an import that remakes the copies of a known file.
 
     def report(self) -> Json:
         left = self.clock.left(self.progress) if self.clock and self.state == "working" else None
@@ -63,7 +65,10 @@ class Jobs:
             job.work.cancel()
 
     def cancel(self, job_id: str) -> None:
-        self.get(job_id).work.cancel()
+        job = self.get(job_id)
+        job.work.cancel()
+        if job.state == "waiting":  # Nothing to stop, so there is no need to wait for its turn.
+            job.state = "cancelled"
 
     def stop(self) -> None:
         """The editor is closing: end all work now, so that nothing keeps running unseen."""
@@ -72,14 +77,22 @@ class Jobs:
         for worker in self._workers.values():
             worker.shutdown(cancel_futures=True)
 
-    def tidy(self, folder: str, project_dir: Path) -> None:
-        """Clears half-made files that a crash left behind. Only ever looks inside the cache folder."""
+    def tidy(self, folder: str, project_dir: Path, used: set[str]) -> None:
+        """Clears half-made files that a crash left behind, and preview copies the project no longer uses."""
         if any(job["state"] in ("waiting", "working") for job in self.list(folder)):
             return
         cache = project_dir / "cache"
         for leftover in [*cache.glob("*.tmp"), *cache.glob("export-*")]:
             if leftover.is_dir() and not leftover.is_symlink():
                 shutil.rmtree(leftover, ignore_errors=True)
+        # Recent ones stay: another window may be busy with them, or an undo may still need them.
+        old = time.time() - 24 * 3600
+        for unfinished in [*(project_dir / "exports").glob("my-editor-*.part"), *(project_dir / "media").glob("my-editor-*.part")]:
+            if unfinished.stat().st_mtime < old:
+                unfinished.unlink(missing_ok=True)
+        for copy in cache.glob("*/source.json"):  # Only folders that this app made have this file.
+            if copy.parent.name not in used and copy.stat().st_mtime < old:
+                shutil.rmtree(copy.parent, ignore_errors=True)
 
     def _add(self, job: Job, action: Callable[[Job], None]) -> Json:
         def run() -> None:
@@ -108,6 +121,10 @@ class Jobs:
 
     def import_file(self, folder: str, project_dir: Path, path: Path, name: str, media_id: str | None = None) -> Json:
         """With a media_id, remakes the preview copies of a file the project already has."""
+        if media_id:
+            for job in list(self._jobs.values()):
+                if (job.folder, job.media_id) == (folder, media_id) and job.state in ("waiting", "working"):
+                    return job.report()  # Already being done, for example from before a page refresh.
 
         def action(job: Job) -> None:
             info = inspect(path)
@@ -121,33 +138,28 @@ class Jobs:
             try:
                 facts = prepare(path, info, building, job.work, progress)
                 job.work.check()
-                shutil.rmtree(final, ignore_errors=True)
-                for attempt in range(6):
-                    try:
-                        building.rename(final)
-                        break
-                    except PermissionError:  # Windows: a virus scanner may still be looking at the new files.
-                        if attempt == 5:
-                            raise
-                        time.sleep(0.1 * 2**attempt)
+                (building / "source.json").write_text(json.dumps(stamp(path)))
+                if final.exists():
+                    patiently(lambda: shutil.rmtree(final))
+                patiently(lambda: building.rename(final))
             finally:
                 shutil.rmtree(building, ignore_errors=True)
             job.result = {"id": identity, "name": name, **media_reference(project_dir, path), **facts}
 
-        return self._add(Job("import", folder, name), action)
+        job = Job("import", folder, name)
+        job.media_id = media_id
+        return self._add(job, action)
 
     def export(self, folder: str, project: Json, project_dir: Path, target_folder: Path, file_name: str) -> Json:
         def action(job: Job) -> None:
             target_folder.mkdir(parents=True, exist_ok=True)
-            for n in range(1, 10_000):  # Never writes over an earlier export, or anything else.
-                target = target_folder / (f"{file_name}.mp4" if n == 1 else f"{file_name} ({n}).mp4")
-                if not target.exists():
-                    break
+            unfinished = target_folder / f"my-editor-{job.id}.part"
 
             def progress(value: float) -> None:
                 job.progress = min(0.999, value)
 
-            Export(project, project_dir, target, project_dir / "cache" / f"export-{job.id[:8]}", job.work, progress).run()
+            Export(project, project_dir, unfinished, project_dir / "cache" / f"export-{job.id[:8]}", job.work, progress).run()
+            target = place_new(unfinished, target_folder, file_name, ".mp4")
             job.target = target
             job.result = {"file": str(target), "name": target.name, "bytes": target.stat().st_size}
 
@@ -166,7 +178,7 @@ def media_state(project: Json, project_dir: Path) -> list[Json]:
         states.append({
             "id": media["id"],
             "original": (project_dir / media["path"]).is_file(),
-            "ready": all((cache / name).is_file() for name in files),
+            "ready": all((cache / name).is_file() for name in files) and not has_changed(project_dir, media),
         })
     return states
 

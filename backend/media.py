@@ -44,6 +44,10 @@ class Info:
     video_stream: int | None = None
     audio_stream: int | None = None
     transfer: str = ""
+    primaries: str = ""
+    matrix: str = ""
+    start: float = 0  # Where the file's own clock begins. Camcorder files rarely start at 0.
+    jumpable: bool = True
 
     @property
     def hdr(self) -> bool:
@@ -58,10 +62,31 @@ def _ratio(text: str | None) -> float:
         return 1
 
 
-def inspect(path: Path) -> Info:
+def check_type(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix not in VIDEO_TYPES | AUDIO_TYPES | IMAGE_TYPES:
         raise ProjectError(f"my-editor cannot use {suffix or 'this kind of'} files. Try MP4, MOV, MP3, WAV, OPUS, JPG, PNG or HEIC.", 415)
+    return suffix
+
+
+def stamp(path: Path) -> dict[str, int]:
+    """Tells whether a file was changed later by another program."""
+    facts = path.stat()
+    return {"size": facts.st_size, "modified": facts.st_mtime_ns // 1_000_000}
+
+
+def has_changed(project_dir: Path, media: dict[str, Any]) -> bool:
+    """True if the original is no longer the file its preview copy was made from."""
+    original = project_dir / media["path"]
+    try:
+        made_from = json.loads((project_dir / "cache" / media["id"] / "source.json").read_text())
+        return original.is_file() and made_from != stamp(original)
+    except (OSError, ValueError):
+        return False
+
+
+def inspect(path: Path) -> Info:
+    suffix = check_type(path)
     if not path.is_file():
         raise ProjectError("The file could not be found.", 404)
     if path.stat().st_size == 0:
@@ -71,7 +96,10 @@ def inspect(path: Path) -> Info:
         return Info("image", width=width, height=height)
 
     data = probe(path)
-    info = Info("audio", seconds=float(data.get("format", {}).get("duration") or 0))
+    about = data.get("format", {})
+    info = Info("audio", seconds=float(about.get("duration") or 0), start=float(about.get("start_time") or 0))
+    # Camcorder files (.mts) have no list of places to jump to, so jumping can land after the wanted picture.
+    info.jumpable = about.get("format_name") != "mpegts"
     for stream in data.get("streams", []):
         info.seconds = info.seconds or float(stream.get("duration") or 0)
         if stream.get("codec_type") == "audio" and info.audio_stream is None and stream.get("codec_name"):
@@ -79,7 +107,7 @@ def inspect(path: Path) -> Info:
         # Music files can carry a cover picture, which FFmpeg lists as a one-frame video.
         elif stream.get("codec_type") == "video" and info.video_stream is None and not stream["disposition"].get("attached_pic"):
             info.video_stream = stream["index"]
-            info.transfer = stream.get("color_transfer", "")
+            info.transfer, info.primaries, info.matrix = (stream.get(f"color_{k}", "") for k in ("transfer", "primaries", "space"))
             width, height = round(stream["width"] * _ratio(stream.get("sample_aspect_ratio"))), stream["height"]
             turn = next((s["rotation"] for s in stream.get("side_data_list", []) if "rotation" in s), 0)
             info.width, info.height = (height, width) if round(turn) % 180 else (width, height)
@@ -94,34 +122,39 @@ def inspect(path: Path) -> Info:
 
 # ---- The shared FFmpeg recipes. Preview copies and export both use these, which is why they match. ----
 
-def timing_input(path: Path, seek: float = 0) -> list[str]:
+def timing_input(path: Path, info: Info, seek: float = 0) -> list[str]:
     """Reads a file with its own clock kept exactly, however far into it we jump."""
-    jump = ["-ss", f"{seek:.3f}", "-noaccurate_seek"] if seek > 0 else []
+    jump = ["-ss", f"{seek:.3f}", "-noaccurate_seek"] if seek > 0 and info.jumpable else []
     return [*jump, *source(path)]
 
 
-KEEP_CLOCK = ["-copyts", "-start_at_zero"]
+KEEP_CLOCK = ["-copyts"]
 
 
 def video_filter(info: Info, width: int, height: int) -> str:
     """Resize, then normal (SDR, BT.709) colours. HDR phone video is toned down to look right on every screen."""
     size = f"scale={width}:{height}:flags=bicubic"
     if info.hdr:
+        known = lambda value, usual: usual if value in ("", "unknown") else value
+        given = f"color_primaries={known(info.primaries, 'bt2020')}:colorspace={known(info.matrix, 'bt2020nc')}"
         return (
-            f"{size},zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
+            f"{size},setparams={given},zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
             "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,setsar=1"
         )
+    if info.matrix in ("", "unknown") and min(info.width, info.height) >= 720:
+        size += ":in_color_matrix=bt709"  # HD video that does not name its colours nearly always means these.
     return f"{size}:out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1"
 
 
-# Variable-frame-rate phone video becomes exactly 30 evenly spaced pictures a second, counted from the file's start.
-STEADY = f"fps={FPS}:start_time=0"
+def steady(info: Info) -> str:
+    """Variable-frame-rate phone video becomes exactly 30 evenly spaced pictures a second, counted from the file's start."""
+    return f"setpts=PTS-{info.start:.6f}/TB,fps={FPS}:start_time=0"
 
 
 def audio_arguments(info: Info, target: Path) -> list[str]:
     """Any sound becomes plain 48 kHz stereo, with silence filled in where the file has gaps."""
     return [
-        "-map", f"0:{info.audio_stream}", "-af", f"aresample={SAMPLE_RATE}:async=1:first_pts=0",
+        "-map", f"0:{info.audio_stream}", "-af", f"asetpts=PTS-{info.start:.6f}/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0",
         "-ac", "2", "-c:a", "pcm_s16le", "-f", "s16le", f"file:{target}",
     ]
 
@@ -189,7 +222,7 @@ def prepare(path: Path, info: Info, folder: Path, work: Work, progress: Callable
     if info.kind == "video":
         width, height = preview_size(info.width, info.height)
         outputs += [
-            "-map", f"0:{info.video_stream}", "-vf", f"{STEADY},{video_filter(info, width, height)}",
+            "-map", f"0:{info.video_stream}", "-vf", f"{steady(info)},{video_filter(info, width, height)}",
             # One thread: more are no faster here, and on a busy computer they make this ten times slower.
             "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-b:v", "2500k", "-qmin", "4", "-qmax", "36",
             "-g", str(KEYFRAME_EVERY), "-force_key_frames", f"expr:not(mod(n,{KEYFRAME_EVERY}))",
@@ -198,7 +231,7 @@ def prepare(path: Path, info: Info, folder: Path, work: Work, progress: Callable
     if info.audio_stream is not None:
         outputs += audio_arguments(info, sound)
     run_ffmpeg(
-        work, [*KEEP_CLOCK, *timing_input(path), *outputs], log,
+        work, [*KEEP_CLOCK, *timing_input(path, info), *outputs], log,
         lambda seconds: progress(min(0.98, seconds / info.seconds) if info.seconds else 0),
     )
 
@@ -208,8 +241,8 @@ def prepare(path: Path, info: Info, folder: Path, work: Work, progress: Callable
             raise ProjectError("There are no pictures in this video.", 422)
         facts["frames"] = len(sizes)
         (folder / "video.json").write_text(json.dumps({"width": width, "height": height, "keyframeEvery": KEYFRAME_EVERY, "sizes": sizes}))
-        moment = min(1.0, len(sizes) / FPS / 2)
-        run_ffmpeg(work, ["-ss", f"{moment:.3f}", "-i", f"file:{video}", "-frames:v", "1", "-vf", "scale=-2:240", f"file:{folder / 'thumb.webp'}"], log)
+        moment = min(FPS, len(sizes) // 2) / FPS
+        run_ffmpeg(work, ["-ss", f"{moment:.3f}", "-i", f"file:{video}", "-frames:v", "1", "-vf", "scale=-2:240", "-update", "1", f"file:{folder / 'thumb.webp'}"], log)
     if info.audio_stream is not None:
         facts["audioFrames"] = write_waveform(sound, folder / "peaks.bin")
     if not facts["frames"] and not facts["audioFrames"]:

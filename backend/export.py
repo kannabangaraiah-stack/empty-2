@@ -14,7 +14,8 @@ from typing import Any, Callable
 import numpy
 
 from .media import (
-    FPS, KEEP_CLOCK, SAMPLE_RATE, SAMPLES_PER_FRAME, STEADY, Info, audio_arguments, inspect, open_image, timing_input, video_filter,
+    FPS, KEEP_CLOCK, SAMPLE_RATE, SAMPLES_PER_FRAME, Info, audio_arguments, has_changed, inspect, open_image, steady, timing_input,
+    video_filter,
 )
 from .projects import ProjectError
 from .tools import Work, explain, program, run_ffmpeg
@@ -81,21 +82,24 @@ class Export:
             path = (self.project_dir / media["path"]).resolve()
             if not path.is_file():
                 raise ProjectError(f"The original file {media['name']} could not be found. Put it back, or use Find file in the Library.", 404)
+            if has_changed(self.project_dir, media):
+                raise ProjectError(f"{media['name']} was changed by another program. Refresh this page so that the editor reads it again, then export.", 409)
             self.found[media["id"]] = path, inspect(path)
         return self.found[media["id"]]
 
     def run(self) -> None:
         self.temporary.mkdir(parents=True, exist_ok=True)
-        unfinished = self.target.with_name(self.target.name + ".part")
+        finished = False
         try:
             for _, _, layers in self.plan.stretches:
                 for _, media in layers:
                     self.original(media)
             sound = self.mix_sound()
-            self.draw_pictures(sound, unfinished)
-            unfinished.rename(self.target)
+            self.draw_pictures(sound, self.target)
+            finished = True
         finally:
-            unfinished.unlink(missing_ok=True)
+            if not finished:
+                self.target.unlink(missing_ok=True)
             shutil.rmtree(self.temporary, ignore_errors=True)
 
     # ---- Sound ----
@@ -106,8 +110,11 @@ class Export:
         for _, media, _ in self.plan.sounds:
             if media["id"] not in decoded:
                 path, info = self.original(media)
+                if info.audio_stream is None:  # Replaced by a copy without sound.
+                    decoded[media["id"]] = numpy.zeros((0, 2), "<i2")
+                    continue
                 raw = self.temporary / f"{len(decoded)}.pcm"
-                run_ffmpeg(self.work, [*KEEP_CLOCK, *timing_input(path), *audio_arguments(info, raw)], self.temporary / "log.txt")
+                run_ffmpeg(self.work, [*KEEP_CLOCK, *timing_input(path, info), *audio_arguments(info, raw)], self.temporary / "log.txt")
                 size = raw.stat().st_size // 4
                 decoded[media["id"]] = numpy.memmap(raw, dtype="<i2", mode="r", shape=(size, 2)) if size else numpy.zeros((0, 2), "<i2")
         mixed = self.temporary / "mix.pcm"
@@ -141,9 +148,9 @@ class Export:
                     program("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
                     "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{W}x{H}", "-framerate", FPS, "-i", "pipe:0",
                     "-f", "f32le", "-ar", SAMPLE_RATE, "-ac", "2", "-i", f"file:{sound}",
-                    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-profile:v", "high",
+                    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-maxrate", "25M", "-bufsize", "25M", "-profile:v", "high",
                     "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", SAMPLE_RATE, "-movflags", "+faststart", "-f", "mp4", f"file:{target}",
+                    "-c:a", "aac", "-b:a", "384k", "-ar", SAMPLE_RATE, "-movflags", "+faststart", "-f", "mp4", f"file:{target}",
                 ],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
             )
@@ -162,11 +169,16 @@ class Export:
                     self.progress((first + count) / total)
                 encoder.stdin.close()
             except OSError:  # The encoder stopped. Its own message, read below, says why.
-                self.work.check()
+                pass
             except BaseException:
                 encoder.kill()
                 encoder.wait()
                 raise
+            finally:
+                try:
+                    encoder.stdin.close()
+                except OSError:
+                    pass
             if self.work.finish(encoder) != 0:
                 raise ProjectError(explain(log.read_text("utf-8", "replace")), 500)
 
@@ -184,13 +196,13 @@ class Export:
                     image = open_image(path)
                     image.thumbnail((W * 2, H * 2))  # Never larger than the export can show.
                     image.save(still, compress_level=1)
-                inputs += ["-i", f"file:{still}"]
+                inputs += ["-f", "image2", "-pattern_type", "none", "-i", f"file:{still}"]
                 begin = f"[{n}:v]"
                 look = "format=yuva420p" if media["alpha"] else "format=yuv420p"
                 colour = lambda w, h: f"scale={w}:{h}:flags=bicubic:out_color_matrix=bt709:out_range=tv,{look},setsar=1"
             else:
-                inputs += timing_input(path, max(0, offset / FPS - 1))
-                begin = f"[{n}:{info.video_stream}]{STEADY},trim=start_pts={offset}:end_pts={offset + count},setpts=PTS-{offset},"
+                inputs += timing_input(path, info, max(0, offset / FPS - 1))
+                begin = f"[{n}:{info.video_stream}]{steady(info)},trim=start_pts={offset}:end_pts={offset + count},setpts=PTS-{offset},"
                 colour = lambda w, h, info=info: video_filter(info, w, h)
             mode = clip["fit"]
             x, y, w, h = place(info.width, info.height, W, H, mode)
@@ -200,7 +212,7 @@ class Export:
                 bx, by, cw, ch = place(info.width, info.height, bw, bh, "fill")
                 steps.append(f"{begin}{colour(w, h)},split[sharp{n}][soft{n}]")
                 steps.append(
-                    f"[soft{n}]scale={cw}:{ch}:flags=area,crop={bw}:{bh}:{-bx}:{-by},gblur=sigma=3,"
+                    f"[soft{n}]format=yuv444p,scale={cw}:{ch}:flags=area,crop={bw}:{bh}:{-bx}:{-by},gblur=sigma=3,"
                     f"scale={W}:{H}:flags=bilinear,{hold}[back{n}]"
                 )
                 steps.append(f"[under{n}][back{n}]overlay=0:0:eof_action=repeat[mid{n}]")
@@ -228,6 +240,7 @@ class Export:
                 process.stdout.close()
                 if process.poll() is None and self.work.cancelled:
                     process.kill()
+                    process.wait()
             if self.work.finish(process) != 0:
                 raise ProjectError(explain(log.read_text("utf-8", "replace")), 500)
 

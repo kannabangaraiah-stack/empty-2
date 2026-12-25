@@ -8,8 +8,13 @@ import { followsRules } from "./timeline";
 const POLL_MS = 400;
 /** Imports that take the place of a file that went missing: job id, then the old media id. */
 const replacing = new Map<string, string>();
+const RETRY_MS = 3000;
 let folder: string | null = null;
+let visit = 0;
 let polling: number | undefined;
+let asking = false;
+/** Finished imports already dealt with, in case the helper program lists one again. */
+const handled = new Set<string>();
 
 const isActive = (job: Job) => job.state === "waiting" || job.state === "working";
 export const exportJob = (jobs: Job[]) => jobs.findLast((j) => j.kind === "export");
@@ -17,8 +22,8 @@ export const importJobs = (jobs: Job[]) => jobs.filter((j) => j.kind === "import
 
 /** When a project opens: check its files, remake lost preview copies, and pick up work that is still going. */
 onChange(() => {
-  if (getState().folder === folder) return;
-  folder = getState().folder;
+  if (getState().folder === folder && getState().visit === visit) return;
+  ({ folder, visit } = getState());
   clearTimeout(polling);
   if (folder) void checkFiles(folder);
 });
@@ -29,7 +34,7 @@ async function checkFiles(opened: string) {
     if (opened !== folder) return;
     const files = await api.files(opened);
     if (opened !== folder) return;
-    set({ files: Object.fromEntries(files.map((f) => [f.id, f])) });
+    set({ files: { ...getState().files, ...Object.fromEntries(files.map((f) => [f.id, f])) } });
     const missing = files.filter((f) => !f.original).length;
     if (missing) say(`${missing === 1 ? "1 original file" : `${missing} original files`} cannot be found. See the Library.`, true);
     const lost = files.filter((f) => f.original && !f.ready);
@@ -38,42 +43,59 @@ async function checkFiles(opened: string) {
   } catch { /* The save status already says when the helper program is not running. */ }
 }
 
-async function poll() {
+/** Asks how the work is going, and keeps asking until all of it has ended. Only one of these runs at a time. */
+async function poll(): Promise<void> {
   clearTimeout(polling);
   const asked = folder;
   if (!asked) return;
+  if (asking) { polling = window.setTimeout(poll, 50); return; }
+  asking = true;
+  let again = 0;
   try {
     const jobs = await api.jobs(asked);
-    if (asked !== folder) return;
-    const before = getState().jobs;
-    for (const job of jobs) if (job.state === "done" && job.kind === "import") await finishImport(asked, job);
-    if (asked !== folder) return;
-    set({ jobs: jobs.filter((j) => !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))) });
-    const was = exportJob(before), now = exportJob(jobs);
-    if (was && now && isActive(was) && now.state === "done") { chime(); say(`Export finished: ${now.result.name}`); }
-    if (was && now && isActive(was) && now.state === "failed") say(now.message, true);
-    if (jobs.some(isActive)) polling = window.setTimeout(poll, POLL_MS);
+    if (asked === folder) {
+      for (const job of jobs) if (job.state === "done" && job.kind === "import") finishImport(job);
+      const before = getState().jobs;
+      const known = new Set(jobs.map((j) => j.id));
+      // Work that was going and is now unknown: the helper program was restarted.
+      const lost = before.filter((j) => isActive(j) && !known.has(j.id) && !handled.has(j.id))
+        .map((j) => ({ ...j, state: "failed" as const, message: "This was interrupted, because the editor's helper program stopped. Please try again." }));
+      set({ jobs: [...jobs.filter((j) => !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))), ...lost, ...before.filter((j) => j.state === "failed" && !known.has(j.id))] });
+      const was = exportJob(before), now = exportJob(jobs);
+      if (was && now && isActive(was) && now.state === "done") { chime(); say(`Export finished: ${now.result.name}`); }
+      if (was && now && isActive(was) && now.state === "failed") say(now.message, true);
+      if (jobs.some(isActive)) again = POLL_MS;
+    }
   } catch {
-    if (asked !== folder) return;
-    // The helper program stopped, and its background work with it.
-    const stopped = "The editor's helper program stopped. Run start.bat again, then retry.";
-    set({ jobs: getState().jobs.map((j) => (isActive(j) ? { ...j, state: "failed", message: stopped } : j)) });
+    // Perhaps only a hiccup, or the laptop was asleep. The work may still be going, so ask again.
+    if (asked === folder && getState().jobs.some(isActive)) again = RETRY_MS;
+  } finally {
+    asking = false;
   }
+  if (again) { clearTimeout(polling); polling = window.setTimeout(poll, again); }
 }
 
-async function finishImport(from: string, job: Job) {
-  await api.forget(job.id).catch(() => {});
-  if (from !== folder) return;
+function finishImport(job: Job) {
+  if (handled.has(job.id)) return;
+  handled.add(job.id);
+  void api.forget(job.id).catch(() => {});
   const media = job.result as Media;
   const old = replacing.get(job.id);
   replacing.delete(job.id);
   const project = getState().project!;
   set({ files: { ...getState().files, [media.id]: { id: media.id, original: true, ready: true } } });
-  if (project.media.some((m) => m.id === media.id)) return player.forget(media.id); // Its preview copy was remade.
+  const known = project.media.find((m) => m.id === media.id);
+  if (known) { // Its preview copy was remade. If the original was changed by another program, its length may be new.
+    player.forget(media.id);
+    const swap = (p: Project): Project => ({ ...p, media: p.media.map((m) => (m.id === media.id ? { ...media, name: m.name } : m)) });
+    if ((["frames", "audioFrames", "width", "height", "alpha"] as const).every((k) => known[k] === media[k])) return;
+    if (followsRules(swap(project))) return edit(swap, { keepRedo: true });
+    return say(`${known.name} has changed and is now shorter than its clips. Shorten or delete those clips before you export.`, true);
+  }
   if (old) return replace(project, old, media);
   const same = project.media.find((m) => m.path === media.path);
   if (same) return say(`${same.name} is already in the Library.`);
-  edit((p) => ({ ...p, media: [...p.media, media] }));
+  edit((p) => ({ ...p, media: [...p.media, media] }), { keepRedo: true });
   say(`Imported ${media.name}.`);
 }
 
@@ -111,13 +133,23 @@ export async function importDropped(files: File[]) {
   }
 }
 
+let starting = false;
 export async function startExport() {
+  if (starting) return;
+  starting = true;
+  try { await requestExport(); } finally { starting = false; }
+}
+
+async function requestExport() {
   const from = folder;
   if (!from || !(await save()) || from !== folder) return;
   const old = exportJob(getState().jobs);
   if (old) await api.forget(old.id).catch(() => {});
   audio ??= new AudioContext(); // Made during the click, because browsers allow sound only after one.
-  await api.export(from);
+  const job = await api.export(from);
+  if (from !== folder) return;
+  set({ jobs: [...getState().jobs.filter((j) => j.kind !== "export"), job] });
+  say("Export started. You can keep editing.");
   await poll();
 }
 
@@ -129,6 +161,7 @@ export async function dismiss(id: string) {
 
 export async function cancel(id: string) {
   await api.cancel(id);
+  say("Cancelled.");
   await poll();
 }
 

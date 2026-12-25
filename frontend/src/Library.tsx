@@ -102,7 +102,7 @@ function MediaTab() {
 function ImportRow({ job }: { job: Job }) {
   const failed = job.state === "failed";
   return (
-    <li className="media-row">
+    <li className={"media-row" + (failed ? " failed" : "")}>
       <span className="thumb">{failed ? <CircleAlert size={20} aria-hidden /> : <LoaderCircle size={20} aria-hidden />}</span>
       <span className="media-text">
         <span className="media-name" title={job.name}>{job.name}</span>

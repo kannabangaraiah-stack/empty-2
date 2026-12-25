@@ -26,12 +26,16 @@ export interface State {
   /** What the Clip settings panel is about: clips, or one track, or one marker. */
   selection: string[];
   track: string | null;
+  /** An empty stretch between clips that was clicked: the track, and any frame inside it. */
+  gap: { track: string; frame: number } | null;
   marker: string | null;
   snapping: boolean;
   /** Screen points per frame on the timeline. */
   zoom: number;
   menu: { x: number; y: number; title: string; items: MenuItem[] } | null;
   settings: Settings;
+  /** Goes up each time a project is opened, even if it is the same one again. */
+  visit: number;
   /** Imports and the export, as last reported by the helper program. */
   jobs: Job[];
   files: Record<string, MediaState>;
@@ -51,11 +55,11 @@ markWindowOpen(thisWindow);
 
 const NO_PROJECT = {
   folder: null, project: null, past: [], future: [], save: "none", savedAt: null, dialog: null, question: null,
-  selection: [], track: null, marker: null, menu: null, jobs: [], files: {},
+  selection: [], track: null, gap: null, marker: null, menu: null, jobs: [], files: {},
 } satisfies Partial<State>;
 
 let state: State = {
-  ...NO_PROJECT, busy: false, safeZone: false, quality: "full", snapping: true, zoom: 4, message: null,
+  ...NO_PROJECT, busy: false, safeZone: false, quality: "full", snapping: true, zoom: 4, message: null, visit: 0,
   settings: { uiSize: 100, reduceMotion: false, exportFolder: "" },
 };
 const listeners = new Set<() => void>();
@@ -83,7 +87,7 @@ function change(next: Partial<State> & { project: Project }) {
   const clips = new Set(next.project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
   const selection = (next.selection ?? state.selection).filter((id) => clips.has(id));
   const marker = next.project.markers.some((m) => m.id === (next.marker ?? state.marker)) ? next.marker ?? state.marker : null;
-  set({ ...next, selection, marker, message: null, save: needsAnswer() ? state.save : "unsaved" });
+  set({ ...next, selection, marker, gap: null, message: null, save: needsAnswer() ? state.save : "unsaved" });
   keepDraft();
   if (!needsAnswer()) saveSoon(AUTOSAVE_MS);
 }
@@ -91,19 +95,23 @@ function change(next: Partial<State> & { project: Project }) {
 let lastMerge = { key: "", at: 0 };
 
 /** Changes with the same merge key, made quickly after each other, are undone together. For sliders and typing. */
-export function edit(update: (project: Project) => Project, { select, marker, merge = "" }: { select?: string[]; marker?: string; merge?: string } = {}) {
+export function edit(update: (project: Project) => Project, { select, marker, merge = "", keepRedo = false }: {
+  select?: string[]; marker?: string; merge?: string;
+  /** For a finished import: it happens by itself, so it must not cost the user their Redo steps. */
+  keepRedo?: boolean;
+} = {}) {
   if (!state.project) return;
   const project = update(state.project);
   if (project === state.project) {
-    if (select) set({ selection: select, track: null, marker: null });
+    if (select) set({ selection: select, track: null, gap: null, marker: null });
     return;
   }
   const together = merge && merge === lastMerge.key && Date.now() - lastMerge.at < 1500 && state.past.length > 0;
   lastMerge = { key: merge, at: Date.now() };
   change({
-    project, future: [],
+    project, future: keepRedo ? state.future.map(update) : [],
     past: together ? state.past : [...state.past, state.project].slice(-UNDO_STEPS),
-    ...(select && { selection: select, track: null, marker: null }), ...(marker && { marker, selection: [], track: null }),
+    ...(select && { selection: select, track: null, gap: null, marker: null }), ...(marker && { marker, selection: [], track: null }),
   });
 }
 
@@ -197,7 +205,7 @@ async function show(opened: OpenedProject) {
   const draft = await findDraft(opened);
   clearTimeout(timer);
   revision = project.revision;
-  set({ ...NO_PROJECT, folder, project, save: "saved", savedAt: project.savedAt, message: null });
+  set({ ...NO_PROJECT, folder, project, save: "saved", savedAt: project.savedAt, message: null, visit: state.visit + 1 });
   rememberSession(folder, project.name);
 
   if (usedBackup) {
@@ -280,7 +288,7 @@ export async function saveAsNew() {
   const move = (p: Project): Project => ({ ...p, id: project.id });
   drafts.remove(old.id, thisWindow);
   revision = project.revision;
-  set({ folder, project: move(old), past: state.past.map(move), future: state.future.map(move), save: "unsaved", question: null });
+  set({ folder, project: move(old), past: state.past.map(move), future: state.future.map(move), save: "unsaved", question: null, visit: state.visit + 1 });
   keepDraft();
   rememberSession(folder, old.name);
   if (await save()) say(`Saved in a new folder called ${folder}.`);

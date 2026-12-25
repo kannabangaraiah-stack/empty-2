@@ -16,3 +16,7 @@ Nothing here is being built now. We pick from this list when a round begins.
 - Audio fades, and a warning when the mix is too loud.
 - Let the mouse wheel scroll sideways on the timeline.
 - Group a clip with several others.
+- Brighter or truer colours for iPhone HDR and wide-colour videos, compared on real footage.
+- Smaller empty tracks, and a tighter button layout for small laptop screens.
+- On Windows, stop FFmpeg at once if the black window is closed in the middle of an export.
+- Ask before reading media from another computer when opening a project that someone else made.
