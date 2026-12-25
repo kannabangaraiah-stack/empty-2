@@ -1,6 +1,7 @@
 import { CircleAlert, CircleCheck, CircleDashed, LoaderCircle, MousePointerClick, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { shortcutFor } from "./actions";
+import { run, shortcutFor } from "./actions";
+import { recorder } from "./recorder";
 import { api } from "./api";
 import { ClipSettings } from "./ClipSettings";
 import { Dialogs } from "./Dialogs";
@@ -114,20 +115,36 @@ function keepFocus() {
     // the same button again. Pressing a button with the keyboard has detail 0, and leaves the keyboard where it is.
     const pressed = e instanceof MouseEvent && e.detail > 0
       && now?.matches("button:not([role=tab]), input[type=range], input[type=radio]") && !now.closest(".timeline");
-    if (project && !dialog && !question && !menu && document.hasFocus() && (now === document.body || pressed))
+    if (!project || dialog || question || menu || !document.hasFocus() || !(now === document.body || pressed)) return;
+    // A button in a side panel that disappeared after a key press: go to what is nearest, not all the way back to the timeline.
+    const mouse = e instanceof MouseEvent && e.detail > 0;
+    const near = !mouse && !pressed && around.find((el) => el.isConnected)?.querySelector<HTMLElement>("button, input:not([disabled]), select");
+    if (near) near.focus();
+    else
       document.querySelector<HTMLElement>(".tracks")?.focus({ preventScroll: true });
+  };
+  let around: Element[] = [];
+  const remember = () => {
+    around = [];
+    for (let el = document.activeElement?.closest(".settings, .meter") && document.activeElement?.parentElement; el; el = el.parentElement) {
+      if (el.matches(".buttons, .field, fieldset, .card, .fields, .meter")) around.push(el);
+      if (el.matches(".settings, .meter")) break;
+    }
   };
   // At once after a click, so that a quick key press already goes to the right place. Again after the screen has changed.
   const check = (e: Event) => { if (e.type === "click") look(e); setTimeout(() => look(e)); };
   // Esc lets go of whatever is selected.
   const escape = (e: globalThis.KeyboardEvent) => {
+    if (e.key === "Escape" && recorder().phase === "recording" && !getState().dialog && !getState().menu) return void run("voice.record");
     const { dialog, question, menu, selection, track, marker, gap } = getState();
-    if (e.key === "Escape" && !dialog && !question && !menu && (selection.length || track || marker || gap)) set({ selection: [], track: null, gap: null, marker: null });
+    if (e.key === "Escape" && !dialog && !question && !menu && (selection.length || track || marker || gap)) set({ selection: [], track: null, gap: null, point: null, marker: null });
   };
+  document.addEventListener("focusin", remember);
   document.addEventListener("focusout", check);
   document.addEventListener("click", check);
   window.addEventListener("keydown", escape);
   return () => {
+    document.removeEventListener("focusin", remember);
     document.removeEventListener("focusout", check);
     document.removeEventListener("click", check);
     window.removeEventListener("keydown", escape);
@@ -198,7 +215,7 @@ function StatusLine({ state }: { state: State }) {
   return (
     <footer className="status">
       <MousePointerClick size={16} aria-hidden />
-      <span>Selected: {selected(state)}</span>
+      <span className="chosen" title={selected(state)}>Selected: {selected(state)}</span>
       <span>{next(state)}</span>
       <span role="status" className={"message" + (message?.problem ? " problem" : "")}>
         <span key={message?.number}>{message?.text}</span>

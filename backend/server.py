@@ -268,4 +268,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     port = parser.parse_args().port
-    uvicorn.run(create_app(projects_folder()), host=HOST, port=port, log_level="warning")
+    uvicorn.run(create_app(projects_folder()), host=HOST, port=port, log_level="warning", timeout_graceful_shutdown=2)

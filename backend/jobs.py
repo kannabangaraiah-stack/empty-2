@@ -39,6 +39,14 @@ class Job:
         }
 
 
+def remove_if_older(file: Path, seconds: float) -> None:
+    try:
+        if file.stat().st_mtime < time.time() - seconds:
+            file.unlink()
+    except OSError:
+        pass  # Gone already, or Windows says that it is in use. Next time, then.
+
+
 class Jobs:
     """One import and one export at a time, to stay gentle on an 8 GB laptop."""
 
@@ -48,6 +56,7 @@ class Jobs:
         self._workers = {kind: ThreadPoolExecutor(1, thread_name_prefix=kind) for kind in ("import", "level", "export")}
         self._versions = threading.Lock()  # Faster, slower and evened-out sounds are made one at a time.
         self._version_work = Work()
+        self._version_used: dict[Path, float] = {}
 
     def get(self, job_id: str) -> Job:
         job = self._jobs.get(job_id)
@@ -91,16 +100,16 @@ class Jobs:
         used = {m["id"] for m in project["media"]}
         versions = {(c["mediaId"], version_name(c["speed"], c["even"])) for t in project["tracks"] for c in t["clips"]}
         # Recent ones stay: another window may be busy with them, or an undo may still need them.
-        old = time.time() - 24 * 3600
+        day = 24 * 3600
+        old = time.time() - day
         for unfinished in [*(project_dir / "exports").glob("my-editor-*.part"), *(project_dir / "media").glob("my-editor-*.part")]:
-            if unfinished.stat().st_mtime < old:
-                unfinished.unlink(missing_ok=True)
+            remove_if_older(unfinished, day)
         for copy in cache.glob("*/source.json"):  # Only folders that this app made have this file.
             if copy.parent.name not in used and copy.stat().st_mtime < old:
                 shutil.rmtree(copy.parent, ignore_errors=True)
         for version in cache.glob("*/version-*"):
-            if (version.parent.name, version.name) not in versions and version.stat().st_mtime < old:
-                version.unlink(missing_ok=True)
+            if (version.parent.name, version.name) not in versions:
+                remove_if_older(version, day)
 
     def _add(self, job: Job, action: Callable[[Job], None]) -> Json:
         def run() -> None:
@@ -162,6 +171,7 @@ class Jobs:
         """Measures how loud voice files are. The answer goes into the project, so that Undo works and no file changes."""
 
         def action(job: Job) -> None:
+            skipped = []
             for n, item in enumerate(media):
                 sound = project_dir / "cache" / item["id"] / "audio.pcm"
                 if not sound.is_file():
@@ -171,11 +181,19 @@ class Jobs:
                     job.progress = (n + value) / len(media)
 
                 try:
-                    job.result[item["id"]] = measure_voice(job.work, sound, sound.with_name(f"level-{job.id[:6]}.txt"), progress)
+                    found = measure_voice(job.work, sound, sound.with_name(f"level-{job.id[:6]}.txt"), progress)
+                    if found:
+                        job.result[item["id"]] = found
+                    else:
+                        skipped.append(item["name"])
                 except ProjectError as error:
                     raise ProjectError(f"{item['name']}: {error}", error.status) from error
                 finally:
                     sound.with_name(f"level-{job.id[:6]}.txt").unlink(missing_ok=True)
+
+            if not job.result:
+                raise ProjectError(f"{', '.join(skipped)}: silent, too quiet or too short to measure.", 422)
+            job.result["skipped"] = skipped
 
         return self._add(Job("level", folder, ", ".join(m["name"] for m in media)), action)
 
@@ -185,11 +203,17 @@ class Jobs:
         if not name:
             return cache / "audio.pcm"
         target = cache / name
+        # Not kept as the file's date: a changed date tells the browser that the file is a new one.
+        self._version_used[target] = time.time()
         if not target.is_file():
             with self._versions:
                 if not target.is_file():
                     if not (cache / "audio.pcm").is_file():
                         raise ProjectError("The preview copy is missing.", 404)
+                    # Speeds that were only tried take a lot of space. They are made again if they are needed after all.
+                    for other in cache.glob("version-*.pcm"):
+                        if self._version_used.get(other, 0) < time.time() - 3600:
+                            remove_if_older(other, 3600)
                     make_version(self._version_work, cache / "audio.pcm", target, speed, even)
         return target
 

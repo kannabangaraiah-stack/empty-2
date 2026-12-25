@@ -8,6 +8,7 @@ import {
 import { api, type Settings } from "./api";
 import { cancel, dismiss, evenOut, exportJob, importFiles, levelJob, startExport } from "./jobs";
 import { levelAt } from "./mix";
+import { voicesNow } from "./player/peaks";
 import { player } from "./player/player";
 import { cleanName, clipEnd, findMedia, FPS, isSound, MAX_NAME, timeText, totalFrames, type Fit, type Project } from "./project";
 import { changeRecorder, closeRecorder, openRecorder, recorder, startRecording, stopRecording, useTake } from "./recorder";
@@ -46,6 +47,8 @@ interface Action {
 const needsProject = (s: State) => (s.project ? null : "Create or open a project first.");
 const needsClips = (s: State) => needsProject(s) ?? (totalFrames(s.project) ? null : "Add something to the timeline first.");
 const needsSelection = (s: State) => needsProject(s) ?? (s.selection.length ? null : "Click a clip on the timeline first.");
+/** Starting the video in the middle of a recording would spoil it. */
+const canPlay = (s: State) => (recorder().phase === "recording" ? "You are recording. Press R to stop." : needsClips(s));
 const stepping = { area: "editing", repeats: true, blocked: needsClips } as const;
 const moving = { area: "editing", repeats: true, blocked: needsSelection } as const;
 
@@ -182,16 +185,16 @@ export const ACTIONS = define({
 
   // ---- Playing ----
   "playback.toggle": {
-    label: "Play", tip: "Play or pause.", icon: Play, shortcuts: ["Space"], area: "editing", blocked: needsClips,
+    label: "Play", tip: "Play or pause.", icon: Play, shortcuts: ["Space"], area: "editing", blocked: canPlay,
     run: () => (player.playing ? player.pause() : player.play()),
   },
   "playback.back": {
-    label: "Play backwards", tip: "Play backwards, without sound.", icon: Rewind, shortcuts: ["J"], area: "editing", blocked: needsClips,
+    label: "Play backwards", tip: "Play backwards, without sound.", icon: Rewind, shortcuts: ["J"], area: "editing", blocked: canPlay,
     run: () => player.play(-1),
   },
   "playback.pause": { label: "Pause", tip: "Pause.", icon: Pause, shortcuts: ["K"], area: "editing", run: () => player.pause() },
   "playback.forward": {
-    label: "Play forwards", tip: "Play forwards.", icon: Play, shortcuts: ["L"], area: "editing", blocked: needsClips, run: () => player.play(1),
+    label: "Play forwards", tip: "Play forwards.", icon: Play, shortcuts: ["L"], area: "editing", blocked: canPlay, run: () => player.play(1),
   },
   "playback.previousFrame": { label: "-1 frame", tip: "Go back one frame.", icon: ChevronLeft, shortcuts: ["Left"], ...stepping, run: () => step(-1) },
   "playback.nextFrame": { label: "+1 frame", tip: "Go forward one frame.", icon: ChevronRight, shortcuts: ["Right"], ...stepping, run: () => step(1) },
@@ -211,11 +214,11 @@ export const ACTIONS = define({
   // ---- Editing clips. Each works on the selected clips unless told which ones. ----
   "clip.select": {
     label: "Select", tip: "Select these clips.", icon: MousePointerClick, blocked: needsProject,
-    run: ({ ids }: { ids: string[] }) => set({ selection: ids, track: null, gap: null, marker: null }),
+    run: ({ ids }: { ids: string[] }) => set({ selection: ids, track: null, gap: null, point: null, marker: null }),
   },
   "clip.selectAll": {
     label: "Select all", tip: "Select every clip on the timeline.", icon: MousePointerClick, shortcuts: ["Ctrl + A"], area: "editing", blocked: needsClips,
-    run: () => set({ selection: getState().project!.tracks.flatMap((t) => t.clips.map((c) => c.id)), track: null, gap: null, marker: null }),
+    run: () => set({ selection: getState().project!.tracks.flatMap((t) => t.clips.map((c) => c.id)), track: null, gap: null, point: null, marker: null }),
   },
   "clip.previous": { label: "Select previous clip", tip: "Select the clip before this one.", icon: ChevronLeft, shortcuts: [","], area: "editing", repeats: true, blocked: needsClips, run: () => selectNext(-1) },
   "clip.next": { label: "Select next clip", tip: "Select the clip after this one.", icon: ChevronRight, shortcuts: ["."], area: "editing", repeats: true, blocked: needsClips, run: () => selectNext(1) },
@@ -226,7 +229,11 @@ export const ACTIONS = define({
   "clip.delete": {
     label: "Delete", tip: "Delete what is selected, and leave a gap.", icon: Trash2, shortcuts: ["Delete", "Backspace"], area: "editing",
     blocked: (s) => (s.marker || s.gap ? null : needsSelection(s)),
-    run: (): unknown => getState().gap ? run("gap.close") : (getState().marker ? run("marker.delete") : apply((p) => deleteClips(p, getState().selection), "Deleted. Undo brings it back.")),
+    run: (): unknown => getState().point ? run("point.delete", { id: getState().point!.clip, at: getState().point!.at }) : getState().gap ? run("gap.close") : (getState().marker ? run("marker.delete") : apply((p) => deleteClips(p, getState().selection), "Deleted. Undo brings it back.")),
+  },
+  "point.select": {
+    label: "Choose point", tip: "Choose a volume point. Delete then removes the point and not the clip.", icon: Move, blocked: needsProject,
+    run: (point: { clip: string; at: number }) => set({ point }),
   },
   "clip.deleteAndClose": {
     label: "Delete + close gap", tip: "Delete what is selected, and pull later clips back to close the gap.", icon: FoldHorizontal,
@@ -317,7 +324,7 @@ export const ACTIONS = define({
   },
   "clip.even": {
     label: "Even voice level", icon: AudioWaveform,
-    tip: "Bring the selected sounds to the same comfortable loudness (-16 LUFS). Your original files do not change. Press again to turn it off.",
+    tip: "Make different recordings equally loud (about -16 LUFS). It changes each file as a whole: a quiet sentence inside it stays quieter than the rest. Press again to turn it off.",
     blocked: (s) => (levelJob(s.jobs) ? "Another measurement is still running." : needsProject(s)),
     run: ({ ids = soundsOf(getState()) }: { ids?: string[] } = {}) => {
       const project = getState().project!;
@@ -378,7 +385,7 @@ export const ACTIONS = define({
   // ---- Tracks ----
   "track.select": {
     label: "Track settings", tip: "Show this track's volume and other controls on the right.", icon: SlidersHorizontal, blocked: needsProject,
-    run: ({ id }: { id: string }) => set({ track: id, selection: [], gap: null, marker: null }),
+    run: ({ id }: { id: string }) => set({ track: id, selection: [], gap: null, point: null, marker: null }),
   },
   "track.mute": { label: "Mute", tip: "Silence this whole track, or bring its sound back.", icon: VolumeX, blocked: needsProject, run: ({ id }: { id: string }) => toggleTrack(id, "muted") },
   "track.solo": { label: "Solo", tip: "Hear only this track and other solo tracks. This also applies to the export.", icon: Headphones, blocked: needsProject, run: ({ id }: { id: string }) => toggleTrack(id, "solo") },
@@ -394,7 +401,14 @@ export const ACTIONS = define({
     run: ({ id }: { id: string }) => {
       const track = getState().project!.tracks.find((t) => t.id === id)!;
       edit((p) => changeTrack(p, id, { duck: !track.duck }));
-      say(track.duck ? `${track.name} no longer gets quieter under voices.` : `${track.name} now gets quieter while a Voice track is heard.`);
+      if (track.duck) return say(`${track.name} no longer gets quieter under voices.`);
+      // The voices may still have to be loaded, so ask again in a moment.
+      setTimeout(() => {
+        const { project } = getState();
+        if (!project?.tracks.find((t) => t.id === id)?.duck) return;
+        if (voicesNow(project).length) say(`${track.name} now gets quieter while someone speaks on a Voice track.`);
+        else say("Switched on, but nobody speaks on a Voice track yet. Drag your voice from its Audio track up to a Voice track.", true);
+      }, 300);
     },
   },
   "track.duckAmount": {
@@ -406,9 +420,9 @@ export const ACTIONS = define({
     run: ({ loudest = player.loudest, job }: { loudest?: number; job?: string } = {}) => {
       if (loudest <= 0.9) throw new Refusal("The sound is not too loud.");
       edit((p) => p.tracks.filter(isSound).reduce((next, t) => changeTrack(next, t.id, { volume: Math.floor((t.volume * 89) / loudest) / 100 }), p));
-      player.loudest = 0;
+      player.forgetLoudest();
       if (job) void dismiss(job);
-      say("All sound tracks are a little quieter now. Play again to check.");
+      say(`All sound tracks now play at ${Math.round(89 / loudest)}% of their volume before. Play again to check.`);
     },
   },
 
@@ -417,7 +431,8 @@ export const ACTIONS = define({
     label: "Record voice", tip: "Record your voice with a microphone. The recording goes on a Voice track at the playhead.", icon: Mic, shortcuts: ["R"], area: "editing", blocked: needsProject,
     run: () => {
       const { phase } = recorder();
-      return phase === "off" || phase === "problem" ? openRecorder() : phase === "ready" ? startRecording() : phase === "recording" ? stopRecording() : undefined;
+      return phase === "off" || phase === "problem" ? openRecorder() : phase === "ready" ? startRecording() : phase === "recording" ? stopRecording()
+        : phase === "review" ? say("You have a recording to listen to. Choose Use this recording, Record again or Throw away.") : undefined;
     },
   },
   "voice.use": { label: "Use this recording", tip: "Save it in your project and put it on a Voice track.", icon: Check, run: useTake },
@@ -442,7 +457,7 @@ export const ACTIONS = define({
     run: () => {
       let id = "";
       edit((p) => { const added = addMarker(p, player.frame); id = added.id; return added.project; });
-      set({ marker: id, selection: [], gap: null, track: null });
+      set({ marker: id, selection: [], gap: null, point: null, track: null });
       say(`Marker at ${timeText(player.frame)}. Add a note on the right.`);
     },
   },
@@ -450,7 +465,7 @@ export const ACTIONS = define({
     label: "Go to marker", tip: "Go to this marker and show its note.", icon: MapPin, blocked: needsProject,
     run: ({ id }: { id: string }) => {
       player.seek(getState().project!.markers.find((m) => m.id === id)!.frame);
-      set({ marker: id, selection: [], gap: null, track: null });
+      set({ marker: id, selection: [], gap: null, point: null, track: null });
     },
   },
   "marker.note": {
@@ -535,7 +550,7 @@ function selectNext(direction: 1 | -1) {
     .filter((c) => !c.link || (!seen.has(c.link) && seen.add(c.link)));
   const now = order.findIndex((c) => withLinks(project!, [c.id]).some((id) => selection.includes(id)));
   const next = order[now < 0 ? (direction === 1 ? 0 : order.length - 1) : Math.max(0, Math.min(order.length - 1, now + direction))];
-  set({ selection: withLinks(project!, [next.id]), track: null, gap: null, marker: null });
+  set({ selection: withLinks(project!, [next.id]), track: null, gap: null, point: null, marker: null });
   say(`Selected ${findMedia(project!, next.mediaId)?.name}, at ${timeText(next.start)}.`);
   showClip(next.id);
 }

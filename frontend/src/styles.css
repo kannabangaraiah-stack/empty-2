@@ -88,7 +88,7 @@ h1 { font-size: 15px; font-weight: 700; white-space: nowrap; flex: none; }
 .safe { position: absolute; inset: 14% 14% 22% 6%; border: 1px dashed var(--accent); display: grid; align-items: end; }
 .safe span { justify-self: start; background: rgb(0 0 0 / 0.8); color: var(--accent); font-size: 14px; line-height: 1.2; padding: 4px; }
 .controls { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding: 8px; }
-.preview-tools { display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 0; }
+.preview-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; padding: 4px 8px 4px 0; }
 .preview-tools h2 { flex: 1; }
 .preview:focus { outline: none; }
 .preview { container: preview / size; }
@@ -169,10 +169,12 @@ button.track-name[aria-pressed="true"] { border-color: var(--accent); }
 .fade::before { content: ""; position: absolute; left: 6px; top: 1px; width: 10px; height: 10px; background: #fff; border: 1px solid #14171a; border-radius: 2px; }
 .clip:hover .fade, .clip.selected .fade { opacity: 1; }
 .point { width: 20px; height: 20px; margin: -10px 0 0 -10px; cursor: move; }
+.point.chosen::before { outline: 2px solid #fff; background: var(--problem); }
+.clip-name.told { z-index: 2; inset: 6px auto 6px 24px; padding: 0 6px; background: #14171a; border-radius: 3px; }
 .point::before { content: ""; position: absolute; inset: 5px; background: var(--accent); border: 1px solid #14171a; border-radius: 50%; }
-.crossfade { position: absolute; top: 2px; bottom: 2px; z-index: 1; pointer-events: none; border: 1px solid #fff;
+.crossfade { position: absolute; top: 2px; bottom: 2px; z-index: 2; pointer-events: none; border: 1px solid #fff;
   background: linear-gradient(to top right, transparent 47%, #fff 47% 53%, transparent 53%), linear-gradient(to bottom right, transparent 47%, #fff 47% 53%, transparent 53%), rgb(0 0 0 / 0.35); }
-.ducked { position: absolute; bottom: 0; height: 7px; z-index: 1; pointer-events: none; background: repeating-linear-gradient(135deg, var(--voice) 0 4px, #14171a 4px 8px); }
+.ducked { position: absolute; bottom: 0; height: 7px; z-index: 2; pointer-events: none; background: repeating-linear-gradient(135deg, var(--voice) 0 4px, #14171a 4px 8px); }
 .ghost { position: absolute; top: 2px; bottom: 2px; border: 2px dashed #fff; border-radius: 4px; padding: 6px; white-space: nowrap; pointer-events: none; }
 .ghost.problem:not(:empty) { margin: 0; border-color: var(--problem); background: var(--bg); z-index: 3; min-width: max-content; padding: 2px 6px; }
 .playhead, .snap-line { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; pointer-events: none; z-index: 2; }
@@ -186,6 +188,7 @@ button.track-name[aria-pressed="true"] { border-color: var(--accent); }
 
 .status { position: sticky; bottom: 0; z-index: 5; background: var(--bg); grid-area: status; display: flex; align-items: center; gap: 8px; padding: 2px 8px; font-size: 14px; color: var(--muted); }
 .status > span + span:not(:empty) { padding-left: 10px; border-left: 1px solid var(--line); }
+.status > .chosen { flex: 0 1 auto; min-width: 90px; max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .message { flex: 1; color: var(--text); }
 .message.problem { color: var(--problem); }
 
@@ -238,6 +241,9 @@ dl { margin: 6px 0 0; }
 dl div { display: flex; justify-content: space-between; gap: 12px; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); }
 dd { margin: 0; text-align: right; color: var(--muted); }
 
+.settings .empty { flex: none; }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+
 /* Windows High Contrast replaces our colours, so show "chosen" with system colours. */
 @media (forced-colors: active) {
   .tabs button { border-bottom-color: Canvas; }
@@ -245,4 +251,6 @@ dd { margin: 0; text-align: right; color: var(--muted); }
   .tool[aria-pressed="true"], .marker[aria-pressed="true"], button.track-name[aria-pressed="true"], .clip.selected { border: 3px solid Highlight; }
   .playhead, .playhead::before, .snap-line { background: CanvasText; forced-color-adjust: none; }
   .tip { border: 1px solid; }
+  .level, .level > span, .bars i, .dot, .ducked, .crossfade { forced-color-adjust: none; }
+  .level { border: 1px solid CanvasText; }
 }

@@ -1,6 +1,6 @@
 import { audible, percent, type Shape } from "../mix";
 import { FPS, isSound, type Clip, type Project } from "../project";
-import { say } from "../store";
+import { getState, say, set } from "../store";
 import { loadPeaks, shapesNow } from "./peaks";
 
 const SAMPLE_RATE = 48_000;
@@ -9,6 +9,7 @@ const BYTES_PER_SAMPLE = 4; // Two channels of 16 bits.
 const PIECE = 30; // Sound is fetched one second (30 frames) at a time.
 const AHEAD = 3 * FPS;
 const KEEP_PIECES = 60;
+const WAIT = "Preparing the sound. It will play in a moment.";
 const LISTEN = 4096; // Samples the level meter looks at: longer than the time between two screen updates.
 
 /** A clip on its way to the speakers. `shape` follows fades, points and ducking. `volume` is the steady part. */
@@ -25,6 +26,7 @@ export class Sound {
   private voices = new Map<string, Voice>();
   private playing = new Set<AudioBufferSourceNode>();
   private run = 0;
+  private preparing = 0;
   private timer: number | undefined;
   private from = 0;
   private zero = 0;
@@ -47,9 +49,10 @@ export class Sound {
     const heardUntil = (clip: Clip) => lines.get(clip.id)!.first + lines.get(clip.id)!.curve.length - 1;
     const clips = project.tracks.filter(isSound).flatMap((t) => t.clips).filter((c) => heardUntil(c) > from);
     const begins = (clip: Clip) => Math.max(from, lines.get(clip.id)!.first);
-    const slow = window.setTimeout(() => { if (run === this.run) say("Preparing the sound. It will play in a moment."); }, 700);
+    const slow = window.setTimeout(() => { if (run === this.run) say(WAIT); }, 700);
     await Promise.all(clips.filter((c) => begins(c) < from + PIECE).map((c) => this.piece(c, Math.floor((c.in + begins(c) - c.start) / PIECE))));
     clearTimeout(slow);
+    if (getState().message?.text === WAIT) set({ message: null });
     if (run !== this.run) return 0;
 
     this.from = from;
@@ -90,7 +93,7 @@ export class Sound {
 
   private when = (frame: number) => this.zero + (frame - this.from) / FPS;
 
-  /** Makes a clip's loudness follow its line from a frame on. The computer's sound hardware does the rest exactly. */
+  /** Makes a clip's loudness follow its line from a frame on. The browser's audio engine does the rest exactly. */
   private follow({ shape, line }: Voice, frame: number, fresh = false) {
     const from = Math.max(line.first, frame), curve = line.curve.subarray(from - line.first);
     if (!fresh) shape.gain.cancelScheduledValues(0);
@@ -118,8 +121,13 @@ export class Sound {
       : `${this.changed(mediaId)}?speed=${percent(speed) / 100}${even ? `&even=${encodeURIComponent(JSON.stringify(even))}` : ""}`;
 
   /** Starts making a clip's version early, so that Play does not have to wait for it. */
-  prepare(project: Project) {
-    for (const clip of project.tracks.filter(isSound).flatMap((t) => t.clips)) if (percent(clip.speed) !== 100 || clip.even) void this.piece(clip, Math.floor(clip.in / PIECE));
+  async prepare(project: Project) {
+    // One after the other: the browser allows few requests at once, and saving must not have to wait for these.
+    const turn = ++this.preparing;
+    for (const clip of project.tracks.filter(isSound).flatMap((t) => t.clips)) {
+      if (turn !== this.preparing) return;
+      if (percent(clip.speed) !== 100 || clip.even) await this.piece(clip, Math.floor(clip.in / PIECE));
+    }
   }
 
   private piece(clip: Clip, index: number): Promise<AudioBuffer | null> {
@@ -134,7 +142,7 @@ export class Sound {
 
   private async fetchPiece(source: string, index: number): Promise<AudioBuffer | null> {
     const size = PIECE * SAMPLES_PER_FRAME * BYTES_PER_SAMPLE;
-    const reply = await fetch(source, { headers: { Range: `bytes=${index * size}-${(index + 1) * size - 1}` } });
+    const reply = await fetch(source, { cache: "no-store", headers: { Range: `bytes=${index * size}-${(index + 1) * size - 1}` } });
     if (reply.status === 416) return null; // Past the end of the sound: silence.
     if (reply.status !== 206) throw new Error("The sound could not be read.");
     const samples = new Int16Array(await reply.arrayBuffer());

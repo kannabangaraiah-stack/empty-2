@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api, ApiError, type Job, type MediaState, type OpenedProject, type Settings } from "./api";
 import { drafts, markWindowOpen, type Draft } from "./drafts";
 import type { Project } from "./project";
-import { settle } from "./timeline";
+import { settle, withNewFields } from "./timeline";
 import type { ActionName } from "./actions";
 
 export type SaveState = "none" | "saved" | "unsaved" | "saving" | "failed" | "conflict" | "missing";
@@ -30,6 +30,8 @@ export interface State {
   /** An empty stretch between clips that was clicked: the track, and any frame inside it. */
   gap: { track: string; frame: number } | null;
   marker: string | null;
+  /** A volume point that was clicked, so that Delete removes it and not the whole clip. */
+  point: { clip: string; at: number } | null;
   snapping: boolean;
   /** Screen points per frame on the timeline. */
   zoom: number;
@@ -56,7 +58,7 @@ markWindowOpen(thisWindow);
 
 const NO_PROJECT = {
   folder: null, project: null, past: [], future: [], save: "none", savedAt: null, dialog: null, question: null,
-  selection: [], track: null, gap: null, marker: null, menu: null, jobs: [], files: {},
+  selection: [], track: null, gap: null, point: null, marker: null, menu: null, jobs: [], files: {},
 } satisfies Partial<State>;
 
 let state: State = {
@@ -88,7 +90,7 @@ function change(next: Partial<State> & { project: Project }) {
   const clips = new Set(next.project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
   const selection = (next.selection ?? state.selection).filter((id) => clips.has(id));
   const marker = next.project.markers.some((m) => m.id === (next.marker ?? state.marker)) ? next.marker ?? state.marker : null;
-  set({ ...next, selection, marker, gap: null, message: null, save: needsAnswer() ? state.save : "unsaved" });
+  set({ ...next, selection, marker, gap: null, point: null, message: null, save: needsAnswer() ? state.save : "unsaved" });
   keepDraft();
   if (!needsAnswer()) saveSoon(AUTOSAVE_MS);
 }
@@ -104,7 +106,7 @@ export function edit(update: (project: Project) => Project, { select, marker, me
   if (!state.project) return;
   const project = settle(update(state.project));
   if (project === state.project) {
-    if (select) set({ selection: select, track: null, gap: null, marker: null });
+    if (select) set({ selection: select, track: null, gap: null, point: null, marker: null });
     return;
   }
   const together = merge && merge === lastMerge.key && Date.now() - lastMerge.at < 1500 && state.past.length > 0;
@@ -112,7 +114,7 @@ export function edit(update: (project: Project) => Project, { select, marker, me
   change({
     project, future: keepRedo ? state.future.map(update) : [],
     past: together ? state.past : [...state.past, state.project].slice(-UNDO_STEPS),
-    ...(select && { selection: select, track: null, gap: null, marker: null }), ...(marker && { marker, selection: [], track: null }),
+    ...(select && { selection: select, track: null, gap: null, point: null, marker: null }), ...(marker && { marker, selection: [], track: null }),
   });
 }
 
@@ -219,7 +221,7 @@ async function show(opened: OpenedProject) {
   // Carry on as the window that made the draft. If the file was changed by anyone else, the server says so.
   if (draft.window !== thisWindow) markWindowOpen(thisWindow = draft.window);
   if (!usedBackup) revision = draft.baseRevision;
-  change({ project: draft.project });
+  change({ project: withNewFields(draft.project) }); // The draft may come from an older version of the editor.
   say("Brought back your last changes, which had not been saved.");
 }
 
@@ -232,8 +234,13 @@ async function findDraft({ folder, project }: OpenedProject): Promise<Draft | un
   return left.find((draft) => !folders.has(draft.folder));
 }
 
+/** The recorder says here why the project must stay open: a recording that was not used yet would be lost. */
+export const staying = { reason: (): string | null => null };
+const refuseToLeave = () => { const reason = staying.reason(); if (reason) throw new Error(reason); };
+
 /** Finish saving the current project before leaving it. */
 async function leaveCurrent() {
+  refuseToLeave();
   if (await save()) return;
   throw new Error(needsAnswer()
     ? "Your current project has a question to answer first. Close this box to see it."
@@ -254,6 +261,7 @@ export async function openProject(folder: string) {
 
 /** Leaves without saving. The draft stays, so the changes return if the project's folder turns up again. */
 export function closeProject() {
+  refuseToLeave();
   clearTimeout(timer);
   set({ ...NO_PROJECT, message: null });
   try { sessionStorage.removeItem(OPEN_FOLDER); } catch { /* Nothing to forget. */ }

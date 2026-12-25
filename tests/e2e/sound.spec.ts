@@ -235,3 +235,121 @@ test("a refused microphone is explained in plain words", async ({ editor }) => {
   await button(editor, "Close recorder").click();
   await expect(editor.locator(".recorder")).toHaveCount(0);
 });
+
+// ---- Problems that the Round 2 reviewers found ----
+
+test("a recording that was not used yet keeps the project open", async ({ editor, server }) => {
+  await create(editor, "Other");
+  await create(editor, "Talk");
+  await button(editor, "Record voice").click();
+  await button(editor, "Start recording").first().click();
+  await expect(editor.locator(".on-air")).toContainText("0:01");
+  await editor.keyboard.press("Space"); // Must not start the video in the middle of a recording.
+  expect(await editor.evaluate(() => window.myEditorPlayer.playing)).toBe(0);
+  await open(editor, "Other");
+  await expect(editor.getByRole("dialog")).toContainText("recording that is not used yet");
+  await editor.keyboard.press("Escape");
+  await expect(projectName(editor)).toHaveText("Talk");
+  await editor.locator(".recorder").getByRole("button", { name: "Stop recording" }).click();
+  await open(editor, "Other");
+  await expect(editor.getByRole("dialog")).toContainText("recording that is not used yet");
+  await editor.keyboard.press("Escape");
+  await button(editor, "Use this recording").click();
+  await expect(editor.locator(".clip")).toHaveCount(1, { timeout: 15_000 });
+  await open(editor, "Other");
+  await expect(projectName(editor)).toHaveText("Other");
+  expect(server.read("Talk").media).toHaveLength(1);
+});
+
+test("the recorder can be used with the keyboard alone, and focus stays in it", async ({ editor }) => {
+  await create(editor, "Keys");
+  await button(editor, "Record voice").focus();
+  await editor.keyboard.press("Enter");
+  await editor.locator(".recorder").getByRole("button", { name: "Start recording" }).focus();
+  await editor.keyboard.press("Enter");
+  await expect(editor.locator(".recorder").getByRole("button", { name: "Stop recording" })).toBeFocused();
+  await expect(editor.locator(".on-air")).toContainText("0:01");
+  await editor.keyboard.press("Enter");
+  await expect(button(editor, "Use this recording")).toBeFocused();
+});
+
+test("sliders keep the keyboard and the panel keeps its place", async ({ editor, server }) => {
+  const folder = await withSounds(editor, server, { "audio-1": [{}] });
+  await editor.locator(".clip").click();
+  const speed = slider(editor, /^Speed/);
+  await speed.focus();
+  for (let n = 0; n < 4; n++) { await editor.keyboard.press("ArrowRight"); if (n === 1) await editor.waitForTimeout(500); }
+  await expect(speed).toBeFocused();
+  await expect.poll(() => clipOf(server, folder, "audio-1").speed).toBe(1.2);
+  await expect(speed).toHaveValue("120");
+  const panel = editor.locator(".settings");
+  await slider(editor, /^Fade out/).scrollIntoViewIfNeeded();
+  const place = await panel.evaluate((el) => el.scrollTop);
+  expect(place).toBeGreaterThan(20);
+  await slider(editor, /^Fade out/).fill("30");
+  await expect.poll(() => clipOf(server, folder, "audio-1").fadeOut).toBe(30);
+  expect(await panel.evaluate((el) => el.scrollTop)).toBe(place);
+  await button(editor, "Normal speed").focus();
+  await editor.keyboard.press("Enter");
+  await expect(speed).toBeFocused();
+});
+
+test("Delete removes a chosen volume point, not the clip", async ({ editor, server }) => {
+  const folder = await withSounds(editor, server, { "audio-1": [{ points: [{ at: 50, volume: 1 }, { at: 90, volume: 0.5 }] }] });
+  await editor.locator(".clip").click({ position: { x: 20, y: 25 } });
+  await editor.locator("[data-point='50']").click();
+  await editor.keyboard.press("Delete");
+  await expect(editor.locator("[data-point]")).toHaveCount(1);
+  await expect(editor.locator(".clip")).toHaveCount(1);
+  await editor.keyboard.press("Delete");
+  await expect(editor.locator(".clip")).toHaveCount(0);
+  await editor.keyboard.press("Control+z");
+  await expect.poll(() => clipOf(server, folder, "audio-1")?.points).toEqual([{ at: 90, volume: 0.5 }]);
+});
+
+test("a clip split while it is measured is evened as a whole, and Redo survives", async ({ editor, server }) => {
+  const folder = await withSounds(editor, server, { "voice-1": [{ voice: true }] });
+  await editor.locator(".clip").click();
+  await editor.keyboard.press("m");
+  await editor.keyboard.press("Control+z");
+  let letGo = () => {};
+  const held = new Promise<void>((done) => { letGo = done; });
+  await editor.route("**/jobs", async (route) => { await held; await route.continue(); });
+  await editor.locator(".clip").click();
+  await button(editor, "Even voice level").click();
+  await expect(editor.locator(".status .message")).toContainText("Listening");
+  await editor.keyboard.press("Control+Shift+z");
+  await editor.keyboard.press("Control+z");
+  await editor.evaluate(() => window.myEditorPlayer.seek(45));
+  await editor.keyboard.press("s");
+  await expect(editor.locator(".clip")).toHaveCount(2);
+  letGo();
+  await expect.poll(() => server.read(folder).tracks.flatMap((t: { clips: { even: unknown }[] }) => t.clips).filter((c: { even: unknown }) => c.even).length, { timeout: 15_000 }).toBe(2);
+});
+
+test("unsaved changes from a Round 1 editor open without the new fields", async ({ editor, server }) => {
+  const folder = await withSounds(editor, server, { "audio-1": [{}] });
+  await editor.route("**/api/projects/**", (r) => (r.request().method() === "PUT" ? new Promise(() => {}) : r.continue()));
+  await editor.locator(".clip").click();
+  await editor.keyboard.press("m");
+  await expect(editor.locator(".marker")).toHaveCount(1);
+  await editor.waitForTimeout(400);
+  // Make the draft look as Round 1 wrote it.
+  const changed = await editor.evaluate(() => {
+    const name = Object.keys(localStorage).find((k) => k.startsWith("my-editor-draft:"))!;
+    const draft = JSON.parse(localStorage.getItem(name)!);
+    draft.project.formatVersion = 2;
+    for (const t of draft.project.tracks) { delete t.duck; for (const c of t.clips) for (const k of ["speed", "fadeIn", "fadeOut", "crossfade", "points", "even"]) delete c[k]; }
+    // Written last, after the page has written its own on leaving.
+    window.addEventListener("pagehide", () => localStorage.setItem(name, JSON.stringify(draft)));
+    return draft.project.markers.length;
+  });
+  expect(changed).toBe(1);
+  editor.on("dialog", (d) => void d.accept());
+  await editor.unroute("**/api/projects/**");
+  await editor.reload();
+  await expect(editor.locator(".marker")).toHaveCount(1);
+  await expect(editor.locator(".clip")).toHaveCount(1);
+  await saved(editor);
+  expect(server.read(folder).formatVersion).toBe(3);
+});

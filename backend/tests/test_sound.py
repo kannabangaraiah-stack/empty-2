@@ -10,7 +10,7 @@ from backend.export import Export
 from backend.jobs import Jobs
 from backend.media import SAMPLES_PER_FRAME, make_version, measure_voice
 from backend.mix import source_frame, stretched
-from backend.projects import ProjectError, ProjectStore
+from backend.projects import Evened, ProjectStore
 from backend.tests.check_export import inspect_export
 from backend.tests.material import FLASHES, beeps, make
 from backend.tests.test_media import clip, ffmpeg, prepared, project_with
@@ -63,7 +63,7 @@ def test_speed_keeps_the_pitch_and_the_timing(tmp_path, speed):
         first = max(0, int(middle - reach))
         found = numpy.flatnonzero(loud[first : int(middle + reach)]) + first
         away = (found.min() + found.max()) / 2 - middle
-        assert abs(away) / SAMPLES_PER_FRAME < (0.6 if speed >= 1 else 1.5), (flash, away / SAMPLES_PER_FRAME)
+        assert abs(away) / SAMPLES_PER_FRAME < (0.6 if speed >= 1 else 1.2), (flash, away / SAMPLES_PER_FRAME)
     pcm(tmp_path / "t.pcm", tone(4, pitch=1000))
     make_version(Work(), tmp_path / "t.pcm", version, speed, None)
     steady = numpy.fromfile(version, "<i2").reshape(-1, 2)[:, 0]
@@ -82,8 +82,30 @@ def test_even_voice_level_reaches_its_target_and_changes_nothing_else(tmp_path):
         make_version(Work(), sound, tmp_path / "out.pcm", 1, even)
         assert abs(loudness(tmp_path / "out.pcm") + 16) < 1, level
         assert (tmp_path / "out.pcm").stat().st_size == len(before) and sound.read_bytes() == before
-    with pytest.raises(ProjectError, match="silent"):
-        measure_voice(Work(), pcm(tmp_path / "none.pcm", numpy.zeros(RATE * 3)), tmp_path / "log", lambda p: None)
+    assert measure_voice(Work(), pcm(tmp_path / "none.pcm", numpy.zeros(RATE * 3)), tmp_path / "log", lambda p: None) is None
+    # Overdriven sound measures above 0 LUFS. It must still give numbers that can be saved and used.
+    howl = pcm(tmp_path / "howl.pcm", numpy.sign(tone(4, 1, 2500)) * 0.999)
+    even = measure_voice(Work(), howl, tmp_path / "log", lambda p: None)
+    Evened.model_validate(even)
+    make_version(Work(), howl, tmp_path / "out.pcm", 1, even)
+    assert loudness(tmp_path / "out.pcm") < -10
+
+
+def test_silent_files_do_not_stop_the_others_from_being_evened(tmp_path):
+    import time
+    sounds = [wav(tmp_path / "quiet.wav", tone(3, 0.02)), wav(tmp_path / "nothing.wav", numpy.zeros(RATE * 3))]
+    project, folder = project_with(ProjectStore(tmp_path / "p"), sounds, {})
+    jobs = Jobs()
+    def finish(media):
+        job = jobs.even_out(folder.name, folder, media)
+        while (now := jobs.get(job["id"]).report())["state"] in ("waiting", "working"):
+            time.sleep(0.05)
+        return now
+    done = finish(project["media"])
+    assert done["state"] == "done" and done["result"]["skipped"] == ["nothing.wav"] and "m0" in done["result"]
+    failed = finish(project["media"][1:])
+    assert failed["state"] == "failed" and "nothing.wav" in failed["message"]
+    jobs.stop()
 
 
 def test_one_channel_recordings_keep_their_loudness(tmp_path):
@@ -150,6 +172,12 @@ def test_versions_are_made_once_and_tidied_away(tmp_path):
     cache = folder / "cache" / "m0"
     made, other = jobs.version(cache, 2, None), jobs.version(cache, 0.5, None)
     assert jobs.version(cache, 1, None).name == "audio.pcm" and jobs.version(cache, 2, None) == made != other
+    unused, used = jobs.version(cache, 3, None), jobs.version(cache, 0.5, None)
+    for version in (unused, used):
+        os.utime(version, (0, 0))
+    jobs._version_used.pop(unused)
+    jobs.version(cache, 0.8, None)  # Making a new one clears away what was not used lately, and only that.
+    assert not unused.exists() and used.exists()
     for version in (made, other):
         os.utime(version, (0, 0))
     jobs.tidy(folder.name, folder, project)

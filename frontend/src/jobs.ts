@@ -1,9 +1,9 @@
 /** Follows the helper program's background work: imports, remaking preview copies, and exports. */
 import { api, type Job } from "./api";
 import { player } from "./player/player";
-import { clipEnd, timeText, type Evened, type Media, type Project } from "./project";
+import { clipEnd, isSound, timeText, type Clip, type Evened, type Media, type Project } from "./project";
 import { edit, getState, onChange, save, say, set } from "./store";
-import { addMedia, changeClips, findClip, followsRules } from "./timeline";
+import { addMedia, findClip, followsRules } from "./timeline";
 
 const POLL_MS = 400;
 /** Imports that take the place of a file that went missing: job id, then the old media id. */
@@ -11,7 +11,7 @@ const replacing = new Map<string, string>();
 /** Your recordings on their way into the project: job id, then the frame where they start. */
 const recordings = new Map<string, number>();
 /** Voices being measured: job id, then the clips to even out. */
-const voices = new Map<string, string[]>();
+const voices = new Map<string, { ids: string[]; all: Set<string> }>();
 const RETRY_MS = 3000;
 let folder: string | null = null;
 let visit = 0;
@@ -67,10 +67,16 @@ async function poll(): Promise<void> {
       const known = new Set(jobs.map((j) => j.id));
       // Work that was going and is now unknown: the helper program was restarted.
       const lost = before.filter((j) => isActive(j) && !known.has(j.id) && !handled.has(j.id))
-        .map((j) => ({ ...j, state: "failed" as const, message: "This was interrupted, because the editor's helper program stopped. Please try again." }));
-      set({ jobs: [...jobs.filter((j) => j.kind === "level" ? isActive(j) : !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))), ...lost, ...before.filter((j) => j.state === "failed" && !known.has(j.id))] });
+        .map((j) => ({
+          ...j, state: "failed" as const, message: recordings.has(j.id)
+            ? "The editor's helper program stopped. Your recording is safe in the project's media folder. Press Import and choose it there."
+            : "This was interrupted, because the editor's helper program stopped. Please try again.",
+        }));
+      const unmeasured = lost.find((j) => j.kind === "level");
+      if (unmeasured) say(unmeasured.message, true);
+      set({ jobs: [...jobs.filter((j) => j.kind === "level" ? isActive(j) : !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))), ...lost.filter((j) => j.kind !== "level"), ...before.filter((j) => j.state === "failed" && !known.has(j.id))] });
       const was = exportJob(before), now = exportJob(jobs);
-      if (was && now && isActive(was) && now.state === "done") { chime(); say(`Export finished: ${now.result.name}`); }
+      if (was && now && isActive(was) && now.state === "done") { chime(); say(`Export finished: ${now.result.name}${now.result.tooLoudAt != null ? ". The sound was too loud in places. See the message on the right." : ""}`); }
       if (was && now && isActive(was) && now.state === "failed") say(now.message, true);
       if (jobs.some(isActive)) again = POLL_MS;
     }
@@ -121,6 +127,7 @@ function placeRecording(media: Media, start: number) {
   }
   const added = addMedia(known, media.id, track.id, start);
   edit(() => added.project, { select: added.select });
+  requestAnimationFrame(() => document.querySelector(`[data-clip="${added.select[0]}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
   const { clip } = findClip(added.project, added.select[0])!;
   say(`Added ${media.name} to ${track.name}, at ${timeText(clip.start, true)}.${clip.start !== start ? " Its own place was taken, so it went to the nearest free spot." : ""}`);
 }
@@ -132,6 +139,7 @@ export async function importRecording(sound: Blob, start: number) {
   while (project.media.some((m) => m.name === `Voice-over ${n}.wav`)) n++;
   const job = await api.upload(into, new File([sound], `Voice-over ${n}.wav`));
   recordings.set(job.id, start);
+  if (into === folder) set({ jobs: [...getState().jobs, job] });
   void poll();
 }
 
@@ -143,7 +151,7 @@ export async function evenOut(ids: string[]) {
   const media = [...new Set(ids.map((id) => findClip(project, id)?.clip.mediaId).filter((id) => id !== undefined))];
   const job = await api.even(into, media);
   if (into !== folder) return;
-  voices.set(job.id, ids);
+  voices.set(job.id, { ids, all: new Set(project.tracks.flatMap((t) => t.clips.map((c) => c.id))) });
   set({ jobs: [...getState().jobs, job] });
   say("Listening to your voice clips to measure how loud they are.");
   await poll();
@@ -153,21 +161,23 @@ function finishLevel(job: Job) {
   if (handled.has(job.id)) return;
   handled.add(job.id);
   void api.forget(job.id).catch(() => {});
-  const wanted = new Set(voices.get(job.id));
+  const asked = voices.get(job.id);
   voices.delete(job.id);
   if (job.state === "failed") return say(job.message, true);
-  if (job.state !== "done" || !wanted.size) return;
-  const measured = job.result as unknown as Record<string, Evened>;
-  try {
-    let count = 0;
-    edit((p) => {
-      let next = p;
-      for (const track of p.tracks) for (const clip of track.clips)
-        if (wanted.has(clip.id) && measured[clip.mediaId]) { next = changeClips(next, [clip.id], { even: measured[clip.mediaId] }); count++; }
-      return next;
-    });
-    if (count) say(`${count === 1 ? "This voice clip is" : `${count} voice clips are`} now at an even level. Undo brings the old level back.`);
-  } catch (problem) { say((problem as Error).message, true); } // For example, a track was locked meanwhile.
+  if (job.state !== "done") return;
+  if (!asked) return say("The page was refreshed while your voice was being measured. Please press Even voice level again.", true);
+  const { skipped = [], ...measured } = job.result as unknown as Record<string, Evened> & { skipped?: string[] };
+  // Clips that were split off or copied while this was going on count too.
+  const wanted = (c: Clip) => measured[c.mediaId] && (asked.ids.includes(c.id) || !asked.all.has(c.id));
+  let count = 0;
+  const update = (p: Project): Project => ({ ...p, tracks: p.tracks.map((t) => (t.locked || !isSound(t) || !t.clips.some(wanted) ? t
+    : { ...t, clips: t.clips.map((c) => (wanted(c) ? (count++, { ...c, even: measured[c.mediaId] }) : c)) })) });
+  update(getState().project!);
+  const changed = count;
+  if (!changed) return say("The voice level was not changed, because those clips are gone or their track is locked.", true);
+  edit(update, { keepRedo: true });
+  say(`${changed === 1 ? "This clip's file now plays" : `${changed} clips now play`} at about the same loudness as your other evened voices.`
+    + `${skipped.length ? ` Skipped, because it is silent or too short: ${skipped.join(", ")}.` : ""} Undo brings the old level back.`);
 }
 
 function replace(project: Project, old: string, media: Media) {

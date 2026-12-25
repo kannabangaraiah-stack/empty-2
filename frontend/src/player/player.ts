@@ -12,12 +12,12 @@ export type Direction = 1 | -1;
 const layoutOf = (project: Project) =>
   JSON.stringify([project.id, project.tracks.map((t) => t.clips.map((c) => [c.id, c.mediaId, c.start, c.length, c.in, c.speed, c.even, c.crossfade]))]);
 
+const MOST_AHEAD = 60; // Pictures of a file that are made ready early. VideoFrames keeps just enough groups for this.
+
 /**
  * Plays the timeline. Sound is the master clock: the computer's sound hardware counts samples exactly, and every
  * picture is chosen by asking "which frame is being heard right now?". So sound and picture cannot drift apart.
  */
-const MOST_AHEAD = 60; // Pictures of a file that are made ready early. VideoFrames keeps just enough groups for this.
-
 class Player {
   frame = 0;
   playing: Direction | 0 = 0;
@@ -40,11 +40,14 @@ class Player {
 
   /** The loudest left or right sample since Play was pressed. Above 1 it does not fit in a sound file. */
   loudest = 0;
+  private deafUntil = 0;
+  /** After turning down. The meter still hears a little of the old, loud sound, which must not count. */
+  forgetLoudest() { this.loudest = 0; this.deafUntil = performance.now() + 250; }
   /** How loud it is right now, for the level meter. */
   levels(): number[] {
     if (this.playing !== 1 || !this.sound) return [0, 0];
     const now = this.sound.levels();
-    this.loudest = Math.max(this.loudest, ...now);
+    if (performance.now() > this.deafUntil) this.loudest = Math.max(this.loudest, ...now);
     return now;
   }
   private mix = () => (this.sound ??= new Sound(this.address, (id) => `/api/projects/${encodeURIComponent(this.folder)}/sound/${id}`));
@@ -81,7 +84,7 @@ class Player {
       if (this.frame > end) this.seek(end);
       if (this.playing === 1 && !moved) this.sound?.update(project);
       else if (this.playing === 1) void this.play(1);
-      else if (moved && this.sound) this.sound.prepare(project);
+      else if (moved && this.sound) void this.sound.prepare(project);
     }
     if (!this.playing) void this.show();
   }

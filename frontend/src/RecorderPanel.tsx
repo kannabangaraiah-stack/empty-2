@@ -8,10 +8,17 @@ import { ToolButton } from "./ToolButton";
 /** Records your voice. It sits beside the preview, so that you can watch your video while you speak. */
 export function RecorderPanel() {
   const { phase, problem, microphones, microphone, playAlong, lessNoise, seconds, address } = useRecorder();
+  // With the keyboard, stay in this panel when its buttons change, and go to the main one.
+  const box = useRef<HTMLElement>(null), inside = useRef(false);
+  useEffect(() => {
+    if (inside.current) (box.current?.querySelector<HTMLElement>(".tool.primary") ?? box.current)?.focus();
+  }, [phase]);
   if (phase === "off") return null;
   const time = timeText(Math.floor(seconds) * FPS).replace(/\.0$/, "");
   return (
-    <section className={"card recorder" + (phase === "recording" ? " live" : "")} aria-labelledby="recorder-title"
+    <section className={"card recorder" + (phase === "recording" ? " live" : "")} aria-labelledby="recorder-title" ref={box} tabIndex={-1}
+      onFocus={() => { inside.current = true; }}
+      onBlur={(e) => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) inside.current = false; }}
       onKeyDown={(e) => {
         // Esc never throws a recording away: it stops one that is running, and closes the panel only if there is nothing to lose.
         if (e.key !== "Escape" || phase === "review" || phase === "saving") return;
@@ -19,7 +26,7 @@ export function RecorderPanel() {
         void run(phase === "recording" ? "voice.record" : "voice.close");
       }}>
       <h3 id="recorder-title">Record your voice</h3>
-      {phase === "asking" && <p>Waiting for the microphone. If the browser asks, choose Allow.</p>}
+      {phase === "asking" && <p>Waiting for the microphone. If the browser asks, choose Allow while visiting the site.</p>}
       {phase === "problem" && <p className="problem" role="alert">{problem}</p>}
       {phase === "ready" && (
         <>
@@ -31,14 +38,6 @@ export function RecorderPanel() {
           </label>
           <MicrophoneLevel />
           <p className="hint">Speak now: the bar should move, but not reach the end.</p>
-          <label className="choice">
-            <input type="checkbox" checked={playAlong} onChange={(e) => void run("voice.options", { playAlong: e.target.checked })} />
-            <span>Play the video while I record<span className="hint">Use headphones, or the microphone also hears the video.</span></span>
-          </label>
-          <label className="choice">
-            <input type="checkbox" checked={lessNoise} onChange={(e) => void run("voice.options", { lessNoise: e.target.checked })} />
-            <span>Reduce background noise<span className="hint">Turn off if your voice sounds hollow.</span></span>
-          </label>
         </>
       )}
       {phase === "recording" && (
@@ -50,7 +49,7 @@ export function RecorderPanel() {
       {(phase === "review" || phase === "saving") && (
         <>
           <p>Listen before you use it. Length {time}.</p>
-          <audio controls src={address} aria-label="Your recording" />
+          <audio controls controlsList="nodownload noplaybackrate" src={address} aria-label="Your recording" />
           {problem && <p className="problem" role="alert">{problem}</p>}
           {phase === "saving" && <p role="status">Saving your recording</p>}
         </>
@@ -63,6 +62,18 @@ export function RecorderPanel() {
         {phase === "problem" && <ToolButton name="voice.record" label="Try again" icon={Mic} primary />}
         {phase !== "saving" && phase !== "recording" && <ToolButton name="voice.close" label={phase === "review" ? "Throw away" : "Close"} aria={phase === "review" ? "Throw away this recording" : "Close recorder"} />}
       </div>
+      {phase === "ready" && (
+        <>
+          <label className="choice">
+            <input type="checkbox" checked={playAlong} onChange={(e) => void run("voice.options", { playAlong: e.target.checked })} />
+            <span>Play the video while I record<span className="hint">Use headphones, or the microphone also hears the video.</span></span>
+          </label>
+          <label className="choice">
+            <input type="checkbox" checked={lessNoise} onChange={(e) => void run("voice.options", { lessNoise: e.target.checked })} />
+            <span>Reduce background noise<span className="hint">Turn off if your voice sounds hollow.</span></span>
+          </label>
+        </>
+      )}
     </section>
   );
 }

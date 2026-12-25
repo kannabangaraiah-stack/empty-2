@@ -24,6 +24,9 @@ Every review adds what it did not fix. Tick off an idea when it is built.
 
 ## Sound
 - [ ] Remove background noise and echo from any recording.
+- [ ] Smooth out loud and quiet parts inside one recording, not only between recordings.
+- [ ] Warn when "Even voice level" could not reach its target, for example with very quiet speech and loud knocks.
+- [ ] A tiny automatic fade at hard cuts, so that they never click.
 - [ ] Count down 3, 2, 1 before a voice recording starts.
 - [ ] Correct the delay of Bluetooth headphones when recording along with the video.
 - [ ] Let the user choose the loudness that "Even voice level" aims for.

@@ -1,4 +1,4 @@
-// Runs beside the page and passes on every sample from the microphone, so that none are lost while the page is busy.
+// Runs beside the page and passes on every sample from the microphone, so that a busy page does not lose any.
 class Recorder extends AudioWorkletProcessor {
   constructor() { super(); this.block = new Float32Array(2048); this.filled = 0; }
   process([input]) {

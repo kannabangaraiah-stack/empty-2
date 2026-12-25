@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { importRecording } from "./jobs";
 import { player } from "./player/player";
 import { totalFrames } from "./project";
-import { getState, onChange, say } from "./store";
+import { getState, onChange, say, staying } from "./store";
 
 const RATE = 48_000;
 const LONGEST = 20 * 60; // Seconds. The recording is kept in memory until it is used.
@@ -44,9 +44,9 @@ let take: Blob | null = null;
 
 function explain(error: unknown): string {
   const name = (error as DOMException).name;
-  if (name === "NotAllowedError") return "The browser is not allowed to use the microphone. Click the icon at the left of the address bar, allow the microphone, then try again. Also check Windows Settings, Privacy, Microphone.";
+  if (name === "NotAllowedError") return "The browser is not allowed to use the microphone. Click the icon at the left of the address bar, allow the microphone, then try again. Also check the microphone page in Windows Settings: the Handbook shows where.";
   if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone was found. Connect one, then try again.";
-  if (name === "NotReadableError") return "Another program is using the microphone. Close it, then try again.";
+  if (name === "NotReadableError") return "The microphone could not be read. Close other programs that may use it, or connect it again, then try again.";
   return `The microphone could not be started. ${(error as Error).message}`;
 }
 
@@ -55,10 +55,15 @@ export async function openRecorder(microphone = state.microphone) {
   const mine = ++attempt;
   release();
   change({ phase: "asking", problem: "", microphone, seconds: 0 });
+  const ask = (device: string) => navigator.mediaDevices.getUserMedia({
+    // We ask the browser not to change how loud you are. Its echo filter can harm voices when a video plays along.
+    audio: { ...(device && { deviceId: { exact: device } }), channelCount: 1, autoGainControl: false, echoCancellation: false, noiseSuppression: state.lessNoise },
+  });
   try {
-    const opened = await navigator.mediaDevices.getUserMedia({
-      // The browser must not change how loud you are, and its echo filter harms voices when a video plays along.
-      audio: { ...(microphone && { deviceId: { exact: microphone } }), channelCount: 1, autoGainControl: false, echoCancellation: false, noiseSuppression: state.lessNoise },
+    const opened = await ask(microphone).catch((error) => {
+      // The chosen microphone was unplugged: take any other one.
+      if (microphone && ["NotFoundError", "OverconstrainedError"].includes(error.name)) return ask("");
+      throw error;
     });
     if (mine !== attempt) return opened.getTracks().forEach((t) => t.stop());
     stream = opened;
@@ -184,6 +189,9 @@ onChange(() => {
   const now = getState().folder;
   if (now === folder) return;
   folder = now;
-  if (state.phase !== "off") closeRecorder();
+  // "Save as a new project" also changes the folder. A recording then moves along.
+  if (state.phase !== "off" && !(now && busy())) closeRecorder();
 });
-window.addEventListener("beforeunload", (event) => { if (["recording", "review", "saving"].includes(state.phase)) event.preventDefault(); });
+const busy = () => ["recording", "review", "saving"].includes(state.phase);
+staying.reason = () => (busy() ? "You have a recording that is not used yet. Use it or throw it away first." : null);
+window.addEventListener("beforeunload", (event) => { if (busy()) event.preventDefault(); });

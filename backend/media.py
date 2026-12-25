@@ -282,8 +282,8 @@ def speed_filters(speed: float) -> list[str]:
     while left != 1:
         part = min(2.0, max(0.5, left))
         filters.append(f"atempo={part:.6f}")
-        if part < 1:  # When slowing down, atempo is early by about this much. Measured with beeps.
-            filters.append(f"adelay={round(800 / part)}S:all=1")
+        if part < 1:  # When slowing down, atempo is early by about this much. Measured with speech-like sound.
+            filters.append(f"adelay={round(400 / part)}S:all=1")
         left = round(left / part, 6)
     return filters
 
@@ -298,8 +298,11 @@ def loudness_filter(even: dict[str, float], measured: bool) -> str:
     )
 
 
-def measure_voice(work: Work, sound: Path, log: Path, progress: Callable[[float], None]) -> dict[str, float]:
-    """The first of loudnorm's two passes: only listens. The second pass is in make_version."""
+def measure_voice(work: Work, sound: Path, log: Path, progress: Callable[[float], None]) -> dict[str, float] | None:
+    """The first of loudnorm's two passes: only listens. The second pass is in make_version.
+
+    None if there is nothing to measure: silence, or less than about half a second of sound.
+    """
     seconds = sound.stat().st_size / 4 / SAMPLE_RATE
     text = run_ffmpeg(
         work, ["-loglevel", "info", *RAW_SOUND, "-i", f"file:{sound}", "-af", loudness_filter(VOICE_TARGET, False), "-f", "null", "-"], log,
@@ -310,8 +313,9 @@ def measure_voice(work: Work, sound: Path, log: Path, progress: Callable[[float]
         ("measured", "input_i"), ("measuredPeak", "input_tp"), ("measuredRange", "input_lra"), ("measuredThreshold", "input_thresh"), ("offset", "target_offset"),
     )}
     if not all(math.isfinite(n) for n in numbers.values()) or numbers["measured"] < -69:
-        raise ProjectError("This recording is silent, or too quiet to even out.", 422)
-    return {**VOICE_TARGET, **numbers}
+        return None
+    # Extremely distorted sound can measure above 0, which the second pass does not accept.
+    return {**VOICE_TARGET, **numbers, "measured": min(0.0, numbers["measured"]), "measuredThreshold": min(0.0, numbers["measuredThreshold"])}
 
 
 def version_name(speed: float, even: dict[str, float] | None) -> str | None:
@@ -325,7 +329,7 @@ def version_name(speed: float, even: dict[str, float] | None) -> str | None:
 def make_version(work: Work, sound: Path, target: Path, speed: float, even: dict[str, float] | None) -> None:
     samples = sound.stat().st_size // 4
     length = -(-samples * 100 // percent(speed))
-    # loudnorm works at a higher sample rate inside, so its result is brought back to ours.
+    # loudnorm sometimes works at a higher sample rate inside, so its result is brought back to ours.
     filters = [loudness_filter(even, True), f"aresample={SAMPLE_RATE}"] if even else []
     filters += [*speed_filters(speed), f"atrim=end_sample={length}", f"apad=whole_len={length}"]
     unfinished = target.with_name(f"{target.name}.{uuid4().hex[:6]}.part")

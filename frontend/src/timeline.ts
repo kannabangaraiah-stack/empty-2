@@ -53,6 +53,11 @@ function refuseLocked(project: Project, ids: Iterable<string>) {
   if (locked) throw new Refusal(`${locked.name} is locked. Unlock it first.`);
 }
 
+/** Fills in what Round 1 projects did not have yet. The server does the same for project files. */
+export const withNewFields = (project: Project): Project => ({
+  ...project, tracks: project.tracks.map((t) => ({ ...NO_CONTROLS, ...t, clips: t.clips.map((c) => ({ ...PLAIN_CLIP, ...c })) })),
+});
+
 /** How many frames of the file a clip on this track may use, at its speed. Photos can be any length. */
 export function sourceLength(media: Media, track: Track, speed: number): number {
   if (media.kind === "image") return Infinity;

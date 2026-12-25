@@ -25,7 +25,7 @@ export function ClipSettings() {
     )];
   // A newly chosen clip starts at the top of the panel, where its name is.
   const panel = useRef<HTMLElement>(null);
-  useEffect(() => { panel.current!.scrollTop = 0; }, [selection, track, marker]);
+  useEffect(() => { panel.current!.scrollTop = 0; }, [selection.join(), track, marker]);
   return (
     <aside className="panel settings" aria-labelledby="settings-title" ref={panel}>
       <RecorderPanel />
@@ -82,10 +82,11 @@ function Clips() {
             <ToolButton name="clip.toggleSound" icon={muted ? Volume2 : VolumeX} label={`${muted ? "Unmute" : "Mute"}${pictures.length ? " its sound" : ""}`} />
             <ToolButton name="clip.even" pressed={isEvened(project, sounds.map((c) => c.id))} />
           </div>
-          {sounds[0].even && <p className="hint">Even level is on: {sounds[0].even.measured.toFixed(0)} is now {sounds[0].even.target.toFixed(0)} LUFS (a measure of loudness).</p>}
+          {found.length === 1 && lead.track.kind === "audio" && <ToolButton name="track.duck" input={{ id: lead.track.id }} pressed={lead.track.duck} aria={`Lower under voice, for all of ${lead.track.name}`} />}
+          {sounds[0].even && <p className="hint">Even level is on. The file measured {sounds[0].even.measured.toFixed(0)}, and now aims for about {sounds[0].even.target.toFixed(0)} LUFS (a measure of loudness). Quiet parts inside it stay quieter: raise those with volume points.</p>}
         </>
       ) : <p className="hint">{media?.kind === "image" ? "A photo has no sound." : "No sound is linked to this clip."}</p>}
-      {media?.kind !== "image" && <Speed key={lead.clip.speed} value={lead.clip.speed} />}
+      {media?.kind !== "image" && <Speed value={lead.clip.speed} />}
       {sounds.length > 0 && <Fades clips={sounds} project={project} />}
       {sounds.length === 1 && <Points clip={sounds[0]} />}
       {found.some((f) => f.clip.link) && <ToolButton name="clip.unlink" />}
@@ -108,22 +109,30 @@ function Clips() {
   );
 }
 
-/** The new speed is used when you let go of the slider, because clips move and the sound has to be made again. */
+/** For sliders whose change is a lot of work: it is used shortly after the last move, not at every step. */
+function useCalmly(value: number, use: (now: number) => void) {
+  const [now, setNow] = useState(value);
+  const timer = useRef<number>(undefined);
+  const latest = useRef(value);
+  latest.current = value;
+  useEffect(() => setNow(value), [value]);
+  return [now, (next: number) => {
+    setNow(next);
+    clearTimeout(timer.current);
+    // If the change was refused or limited, the slider goes back to what is true.
+    timer.current = window.setTimeout(() => { use(next); setTimeout(() => setNow(latest.current)); }, 300);
+  }] as const;
+}
+
 function Speed({ value }: { value: number }) {
-  const [now, setNow] = useState(percent(value));
-  const slider = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    const el = slider.current!;
-    const done = () => void Promise.resolve(run("clip.speed", { speed: Number(el.value) / 100 })).then(() => { if (el.isConnected) setNow(percent(value)); });
-    el.addEventListener("change", done); // The browser's own event: once, on letting go. React's onChange is sent all the time.
-    return () => el.removeEventListener("change", done);
-  }, [value]);
+  const { selection } = useEditor();
+  const [now, setNow] = useCalmly(percent(value), (speed) => void run("clip.speed", { speed: speed / 100, ids: selection }));
   const speed = speedText(now / 100);
   return (
     <div className="field">
       <label className="field">
         <span>Speed: {speed}</span>
-        <input ref={slider} type="range" min={25} max={400} step={5} value={now} aria-valuetext={`${speed}`} onChange={(e) => setNow(Number(e.target.value))} />
+        <input type="range" min={25} max={400} step={5} value={now} aria-valuetext={`${speed}`} onChange={(e) => setNow(Number(e.target.value))} />
       </label>
       {(now < 50 || now > 200) && <p className="hint">At this speed voices can sound {now < 50 ? "hollow or stretched" : "choppy"}. 0.5x to 2x sounds best.</p>}
       {value !== 1 && <ToolButton name="clip.normalSpeed" />}
@@ -150,32 +159,24 @@ function Fades({ clips, project }: { clips: Clip[]; project: Project }) {
   const most = Math.min(5 * FPS, ...clips.map((c) => c.length));
   return (
     <fieldset>
-      <legend>Fades</legend>
+      <legend>Sound fades</legend>
       {blended("right") ? <p className="hint">The start is blended with the clip before.</p>
         : <Length label="Fade in" value={clip.fadeIn} most={most - clip.fadeOut} change={(frames) => void run("clip.fade", { edge: "in", frames })} />}
       {blended("left") ? <p className="hint">The end is blended with the clip after.</p>
         : <Length label="Fade out" value={clip.fadeOut} most={most - clip.fadeIn} change={(frames) => void run("clip.fade", { edge: "out", frames })} />}
-      {pairs.map(({ left, right }) => <Crossfade key={`${right.id} ${right.crossfade}`} project={project} left={left} right={right} name={right.id === clip.id ? "Crossfade with the clip before" : "Crossfade with the clip after"} />)}
+      {pairs.map(({ left, right }) => <Crossfade key={right.id} project={project} left={left} right={right} name={right.id === clip.id ? "Crossfade with the clip before" : "Crossfade with the clip after"} />)}
     </fieldset>
   );
 }
 
-/** Like the speed, this is used when you let go, because the second clip may have to start earlier. */
 function Crossfade({ project, left, right, name }: { project: Project; left: Clip; right: Clip; name: string }) {
-  const [now, setNow] = useState(right.crossfade);
-  const slider = useRef<HTMLInputElement>(null);
+  const [now, setNow] = useCalmly(right.crossfade, (frames) => void run("clip.crossfade", { id: right.id, frames }));
   const most = longestCrossfade(project, left, right);
-  useEffect(() => {
-    const el = slider.current!;
-    const done = () => { void run("clip.crossfade", { id: right.id, frames: Number(el.value) }); };
-    el.addEventListener("change", done);
-    return () => el.removeEventListener("change", done);
-  }, [right.id]);
   return (
     <>
       <label className="field">
         <span>{name}: {seconds(now)}</span>
-        <input ref={slider} type="range" min={0} max={Math.max(2, most, now)} step={1} value={now} disabled={most < 2} aria-valuetext={`${(now / FPS).toFixed(1)} seconds`} onChange={(e) => setNow(Number(e.target.value))} />
+        <input type="range" min={0} max={Math.max(2, most, now)} step={1} value={now} disabled={most < 2} aria-valuetext={`${(now / FPS).toFixed(1)} seconds`} onChange={(e) => setNow(Number(e.target.value))} />
       </label>
       {most < 2 && <p className="hint">There is no spare sound around this cut to blend. Trim the end of the first clip or the start of the second one a little.</p>}
     </>
@@ -188,7 +189,7 @@ function Points({ clip }: { clip: Clip }) {
   return (
     <fieldset>
       <legend>Volume points</legend>
-      <p className="hint">Make parts of this clip louder or quieter. You can also double-click the clip to add a point, then drag it.</p>
+      <p className="hint">Make parts of this clip louder or quieter. You can also double-click the sound clip to add a point, then drag it. Delete removes the point you clicked.</p>
       {seen.map((p, n) => {
         const volume = Math.round(p.volume * 100), time = timeText(clip.start + p.at - clip.in, true);
         return (
@@ -249,7 +250,7 @@ function TrackPanel({ id }: { id: string }) {
               </label>
               <p className="hint">{voicesNow(project).length
                 ? "Striped parts on the timeline show where a voice makes this track quieter."
-                : "No speech was found on a Voice track yet. If someone speaks in a video, choose Unlink and drag its sound to a Voice track."}</p>
+                : "No speech was found on a Voice track yet. Drag your voice, or the sound of a video, up to a Voice track."}</p>
             </>
           ) : <p className="hint">This track gets quieter by itself while someone speaks on a Voice track.</p>}
         </fieldset>
