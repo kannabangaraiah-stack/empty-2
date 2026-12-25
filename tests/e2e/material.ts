@@ -35,7 +35,7 @@ export async function finished(server: Server, folder: string, id: string) {
 }
 
 /** Two videos and their two sounds, trimmed and shifted differently, so that every flash and beep lands on one frame. */
-export async function makeSyncProject(server: Server) {
+export async function makeSyncProject(server: Server, speed?: number) {
   const { folder, project } = await post(`${server.url}/api/projects`, { name: "Sync" });
   const jobs = await post(`${server.url}/api/projects/${folder}/import`, { paths: [material("tall.mp4"), material("wide.mp4")] });
   const [tall, wide] = [await finished(server, folder, jobs[0].id), await finished(server, folder, jobs[1].id)];
@@ -44,10 +44,13 @@ export async function makeSyncProject(server: Server) {
     ({ id, mediaId, start, in: from, length, volume: 1, muted: false, fit: "fit", link });
   project.media = [tall, wide];
   const put = (track: string, c: object) => project.tracks.find((t: { id: string }) => t.id === track).clips.push(c);
+  if (speed) for (const track of ["video-1", "audio-1"]) put(track, { ...clip(track, tall.id, 0, 0, 75, "a"), speed });
+  else {
   put("video-1", clip("v1", tall.id, 0, 15, 270, "a"));
   put("audio-1", clip("a1", tall.id, 0, 15, 270, "a"));
   put("video-2", clip("v2", wide.id, 15, 30, 240, "b"));
   put("audio-2", clip("a2", wide.id, 15, 30, 240, "b"));
+  }
   await post(`${server.url}/api/projects/${folder}`, { project, baseRevision: 1, window: "test" }, "PUT");
   return folder as string;
 }

@@ -69,7 +69,7 @@ test("a gap can be clicked and closed", async ({ editor, server }) => {
 test("Space plays after a button or slider was clicked, and Esc in a menu keeps the selection", async ({ editor, server }) => {
   await openSync(editor, server);
   await clips(editor, "video-2").click({ position: { x: 100, y: 15 } });
-  await editor.getByRole("slider").click();
+  await editor.getByRole("slider", { name: /^Volume/ }).click();
   await editor.keyboard.press("Space");
   await expect.poll(() => editor.evaluate(() => window.myEditorPlayer.playing)).toBe(1);
   await editor.keyboard.press("Space");

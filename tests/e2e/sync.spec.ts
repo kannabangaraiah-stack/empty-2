@@ -100,3 +100,20 @@ test("GO/NO-GO: two videos and two sounds stay together in the preview, and the 
   report.beepStarts.forEach((beep: number, n: number) => expect(Math.abs(beep - report.flashStarts[n])).toBeLessThan(0.25));
   for (const difference of report.difference) expect(difference).toBeLessThan(4);
 });
+
+for (const speed of [0.5, 2, 4]) test(`a video at ${speed}x plays the right pictures, together with its sound`, async ({ editor, server }) => {
+  await makeSyncProject(server, speed);
+  await open(editor, "Sync");
+  await expect(projectName(editor)).toHaveText("Sync");
+  const drawn = await editor.evaluate(`(async () => {
+    const read = ${readPreview}, p = window.myEditorPlayer, drawn = [];
+    p.onDrawn = (frame) => { if (drawn.at(-1)?.[0] !== frame) drawn.push([frame, read().back]); };
+    await p.play(1);
+    while (p.playing) await new Promise((r) => setTimeout(r, 20));
+    p.onDrawn = null;
+    return drawn;
+  })()`) as [number, number][];
+  console.log(`At ${speed}x: ${drawn.length} of 75 pictures shown`);
+  for (const [frame, back] of drawn) expect(back, `picture ${frame}`).toBe(Math.floor((Math.min(frame, 74) * speed * 100) / 100));
+  expect(drawn.length).toBeGreaterThan(35);
+});

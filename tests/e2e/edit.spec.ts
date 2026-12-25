@@ -210,7 +210,7 @@ test("clip settings: volume, mute, unlink and fit", async ({ editor, server }) =
   const folder = await openSync(editor, server);
   const clipOf = (track: string) => server.read(folder).tracks.find((t: { id: string }) => t.id === track).clips[0];
   await clips(editor, "video-2").click({ position: { x: 200, y: 15 } });
-  const slider = editor.getByRole("slider");
+  const slider = editor.getByRole("slider", { name: /^Volume/ });
   await slider.focus();
   for (let n = 0; n < 4; n++) await editor.keyboard.press("ArrowLeft");
   await expect(editor.getByText("Volume: 80%")).toBeVisible();
@@ -241,7 +241,7 @@ test("track controls: mute, solo, hide, lock and volume", async ({ editor, serve
   await button(editor, "Mute Audio 1").click();
   await editor.locator("button.track-name", { hasText: "Audio 2" }).click();
   await button(editor, "Solo").click();
-  await editor.getByRole("slider").fill("50");
+  await editor.getByRole("slider", { name: /^Volume/ }).fill("50");
   await expect.poll(() => track("audio-2")).toMatchObject({ solo: true, volume: 0.5 });
   expect(track("audio-1").muted && track("video-2").hidden && track("video-1").locked).toBe(true);
   for (let n = 0; n < 5; n++) await button(editor, "Undo").click();
