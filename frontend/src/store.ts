@@ -1,9 +1,12 @@
 import { useSyncExternalStore } from "react";
-import { api, ApiError, type OpenedProject } from "./api";
+import { api, ApiError, type Job, type MediaState, type OpenedProject, type Settings } from "./api";
 import { drafts, markWindowOpen, type Draft } from "./drafts";
 import type { Project } from "./project";
+import type { ActionName } from "./actions";
 
 export type SaveState = "none" | "saved" | "unsaved" | "saving" | "failed" | "conflict" | "missing";
+
+export interface MenuItem { name: ActionName; input?: unknown }
 
 export interface State {
   folder: string | null;
@@ -13,12 +16,25 @@ export interface State {
   save: SaveState;
   savedAt: string | null;
   /** A pop-up the user asked for. */
-  dialog: "new" | "open" | "rename" | null;
+  dialog: "new" | "open" | "rename" | "settings" | "shortcuts" | null;
   /** Something the editor must ask. It waits its turn if a dialog is open, so typing is never lost. */
   question: "conflict" | "missing" | null;
   /** True while a dialog's work is running. The dialog cannot be closed halfway. */
   busy: boolean;
   safeZone: boolean;
+  quality: "full" | "half";
+  /** What the Clip settings panel is about: clips, or one track, or one marker. */
+  selection: string[];
+  track: string | null;
+  marker: string | null;
+  snapping: boolean;
+  /** Screen points per frame on the timeline. */
+  zoom: number;
+  menu: { x: number; y: number; title: string; items: MenuItem[] } | null;
+  settings: Settings;
+  /** Imports and the export, as last reported by the helper program. */
+  jobs: Job[];
+  files: Record<string, MediaState>;
   /** The number makes a repeated message count as new, so screen readers say it again. */
   message: { text: string; problem: boolean; number: number } | null;
 }
@@ -27,6 +43,7 @@ const AUTOSAVE_MS = 250;
 const RETRY_MS = 3000;
 const UNDO_STEPS = 200;
 const OPEN_FOLDER = "my-editor-open-folder";
+const LAST_SESSION = "my-editor-last-session";
 
 /** Identifies this window to the server and in drafts. */
 let thisWindow: string = crypto.randomUUID();
@@ -34,9 +51,13 @@ markWindowOpen(thisWindow);
 
 const NO_PROJECT = {
   folder: null, project: null, past: [], future: [], save: "none", savedAt: null, dialog: null, question: null,
+  selection: [], track: null, marker: null, menu: null, jobs: [], files: {},
 } satisfies Partial<State>;
 
-let state: State = { ...NO_PROJECT, busy: false, safeZone: false, message: null };
+let state: State = {
+  ...NO_PROJECT, busy: false, safeZone: false, quality: "full", snapping: true, zoom: 4, message: null,
+  settings: { uiSize: 100, reduceMotion: false, exportFolder: "" },
+};
 const listeners = new Set<() => void>();
 
 export const getState = () => state;
@@ -59,23 +80,41 @@ const needsAnswer = () => state.save === "conflict" || state.save === "missing";
 
 /** The only way the project ever changes. Every change can be undone and is saved automatically. */
 function change(next: Partial<State> & { project: Project }) {
-  set({ ...next, message: null, save: needsAnswer() ? state.save : "unsaved" });
+  const clips = new Set(next.project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
+  const selection = (next.selection ?? state.selection).filter((id) => clips.has(id));
+  const marker = next.project.markers.some((m) => m.id === (next.marker ?? state.marker)) ? next.marker ?? state.marker : null;
+  set({ ...next, selection, marker, message: null, save: needsAnswer() ? state.save : "unsaved" });
   keepDraft();
   if (!needsAnswer()) saveSoon(AUTOSAVE_MS);
 }
 
-export function edit(update: (project: Project) => Project) {
+let lastMerge = { key: "", at: 0 };
+
+/** Changes with the same merge key, made quickly after each other, are undone together. For sliders and typing. */
+export function edit(update: (project: Project) => Project, { select, marker, merge = "" }: { select?: string[]; marker?: string; merge?: string } = {}) {
   if (!state.project) return;
   const project = update(state.project);
-  if (project !== state.project) change({ project, past: [...state.past, state.project].slice(-UNDO_STEPS), future: [] });
+  if (project === state.project) {
+    if (select) set({ selection: select, track: null, marker: null });
+    return;
+  }
+  const together = merge && merge === lastMerge.key && Date.now() - lastMerge.at < 1500 && state.past.length > 0;
+  lastMerge = { key: merge, at: Date.now() };
+  change({
+    project, future: [],
+    past: together ? state.past : [...state.past, state.project].slice(-UNDO_STEPS),
+    ...(select && { selection: select, track: null, marker: null }), ...(marker && { marker, selection: [], track: null }),
+  });
 }
 
 export function undo() {
+  lastMerge.key = "";
   const project = state.past.at(-1);
   if (project && state.project) change({ project, past: state.past.slice(0, -1), future: [state.project, ...state.future] });
 }
 
 export function redo() {
+  lastMerge.key = "";
   const [project, ...future] = state.future;
   if (project && state.project) change({ project, past: [...state.past, state.project], future });
 }
@@ -142,13 +181,24 @@ async function saveNow(overwrite: boolean): Promise<boolean> {
 
 // ---- Opening ----
 
+/** The project that "Restore your last session" brings back. */
+export function lastSession(): { folder: string; name: string } | null {
+  try { return JSON.parse(localStorage.getItem(LAST_SESSION) ?? "null"); } catch { return null; }
+}
+function rememberSession(folder: string, name: string) {
+  try {
+    sessionStorage.setItem(OPEN_FOLDER, folder);
+    localStorage.setItem(LAST_SESSION, JSON.stringify({ folder, name }));
+  } catch { /* Only used to find the way back. */ }
+}
+
 async function show(opened: OpenedProject) {
   const { folder, project, usedBackup } = opened;
   const draft = await findDraft(opened);
   clearTimeout(timer);
   revision = project.revision;
   set({ ...NO_PROJECT, folder, project, save: "saved", savedAt: project.savedAt, message: null });
-  try { sessionStorage.setItem(OPEN_FOLDER, folder); } catch { /* Only used to reopen after a refresh. */ }
+  rememberSession(folder, project.name);
 
   if (usedBackup) {
     // Saving straight away repairs the project file. The server keeps the damaged one next to it.
@@ -232,7 +282,7 @@ export async function saveAsNew() {
   revision = project.revision;
   set({ folder, project: move(old), past: state.past.map(move), future: state.future.map(move), save: "unsaved", question: null });
   keepDraft();
-  try { sessionStorage.setItem(OPEN_FOLDER, folder); } catch { /* Only used to reopen after a refresh. */ }
+  rememberSession(folder, old.name);
   if (await save()) say(`Saved in a new folder called ${folder}.`);
 }
 

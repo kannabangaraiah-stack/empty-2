@@ -1,10 +1,10 @@
-import { Check, FilePlus2, FolderOpen, X, type LucideIcon } from "lucide-react";
+import { Check, FilePlus2, FolderOpen, FolderX, Minus, Plus, X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { action, run, type ActionName } from "./actions";
+import { action, ACTIONS, run, type ActionName } from "./actions";
 import { api, type ProjectSummary } from "./api";
 import { MAX_NAME } from "./project";
 import { getState, set, useEditor } from "./store";
-import { PlainButton } from "./ToolButton";
+import { PlainButton, ToolButton } from "./ToolButton";
 import { useTooltip } from "./tooltip";
 
 /** Closes what is on top: a dialog first, then a question. Never while its work is still running. */
@@ -20,6 +20,8 @@ export function Dialogs() {
   if (dialog === "rename")
     return <NameDialog key="rename" title="Rename project" label="New name" button="Rename" icon={Check} start={project?.name ?? ""} name="project.rename" />;
   if (dialog === "open") return <OpenDialog />;
+  if (dialog === "settings") return <SettingsDialog />;
+  if (dialog === "shortcuts") return <ShortcutsDialog />;
   if (question === "conflict")
     return (
       <Question key="conflict" title="This project was changed in another window" choices={["project.useOther", "project.keepMine"]}>
@@ -41,13 +43,14 @@ function Dialog({ title, describedBy, children }: { title: string; describedBy?:
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
+    const project = getState().project?.id;
     const el = ref.current!;
     if (!el.open) el.showModal();
     return () => {
       el.close();
-      // The button that opened this may be gone by now, such as the one on the "Start here" card.
-      const back = before && before !== document.body && before.isConnected ? before : document.querySelector<HTMLElement>(".topbar button");
-      back?.focus();
+      // A newly opened project is ready for editing. The button that opened this may also be gone by now.
+      const stay = before && before !== document.body && before.isConnected && getState().project?.id === project;
+      (stay ? before : document.querySelector<HTMLElement>(getState().project ? ".tracks" : ".topbar button"))?.focus({ preventScroll: true });
     };
   }, []);
   return (
@@ -171,6 +174,79 @@ function Question({ title, choices, children }: { title: string; choices: [Actio
           return <PlainButton key={name} {...{ icon, label, tip }} primary={i === 1} onClick={() => void attempt(() => run(name))} />;
         })}
       </div>
+    </Dialog>
+  );
+}
+
+const Done = () => <PlainButton primary icon={Check} label="Done" tip="Close this box." shortcut="Esc" onClick={close} />;
+
+function SettingsDialog() {
+  const { settings } = useEditor();
+  const { problem, attempt } = useAttempt();
+  const change = (input: object) => void attempt(() => run("settings.change", input));
+  const { uiSize, reduceMotion, exportFolder } = settings;
+  return (
+    <Dialog title="Settings">
+      <div className="setting">
+        <span id="ui-size">Size of the editor: {uiSize}%</span>
+        <div className="buttons" role="group" aria-labelledby="ui-size">
+          <PlainButton icon={Minus} label="Smaller" tip="Make everything smaller." reason={uiSize <= 90 ? "This is the smallest size." : null}
+            onClick={() => uiSize > 90 && change({ uiSize: uiSize - 10 })} />
+          <PlainButton icon={Plus} label="Larger" tip="Make everything larger." reason={uiSize >= 150 ? "This is the largest size." : null}
+            onClick={() => uiSize < 150 && change({ uiSize: uiSize + 10 })} />
+        </div>
+      </div>
+      <label className="choice setting">
+        <input type="checkbox" checked={reduceMotion} onChange={(e) => change({ reduceMotion: e.target.checked })} />
+        <span>Reduce motion<span className="hint">Turns off moving decorations in the editor. Your videos are not affected.</span></span>
+      </label>
+      <div className="setting">
+        <span>Finished videos go to</span>
+        <p className="path">{exportFolder || "The exports folder inside each project"}</p>
+        <div className="buttons">
+          <PlainButton icon={FolderOpen} label="Choose folder" tip="Choose where finished videos are saved." onClick={() => void attempt(() => run("settings.pickExportFolder"))} />
+          {exportFolder && <PlainButton icon={FolderX} label="Use project folder" tip="Go back to saving finished videos inside each project." onClick={() => change({ exportFolder: "" })} />}
+        </div>
+      </div>
+      <Problem text={problem} />
+      <div className="dialog-buttons">
+        <ToolButton name="view.shortcuts" />
+        <Done />
+      </div>
+    </Dialog>
+  );
+}
+
+/** Some buttons are named by where they sit on the screen. In a list they need a fuller name. */
+const FULL_NAMES: Partial<Record<ActionName, string>> = {
+  "playback.toggle": "Play or pause", "playback.previousFrame": "Back one frame", "playback.nextFrame": "Forward one frame",
+  "playback.previousCut": "Previous cut", "playback.nextCut": "Next cut", "playback.start": "Jump to the beginning", "playback.end": "Jump to the end",
+  "clip.deleteAndClose": "Delete and close gap", "clip.cut": "Cut out (then paste)", "clip.trimStart": "Move clip's start to the playhead",
+  "clip.trimEnd": "Move clip's end to the playhead", "timeline.snapping": "Snapping on or off", "timeline.fit": "Fit the whole video on the timeline",
+  "marker.add": "Add a marker",
+};
+
+function ShortcutsDialog() {
+  const all = (Object.keys(ACTIONS) as ActionName[]).filter((name) => action(name).shortcuts);
+  const groups = [
+    ["Timeline and preview", "These work after you click the timeline or the preview.", all.filter((n) => action(n).area)],
+    ["Everywhere", "", all.filter((n) => !action(n).area)],
+  ] as const;
+  const mac = navigator.platform.startsWith("Mac");
+  const keys = (list: string[]) => list.map((s) => (mac ? s.replace("Ctrl", "Cmd") : s)).join(" or ");
+  return (
+    <Dialog title="Keyboard shortcuts">
+      <div className="shortcuts" tabIndex={0} role="group" aria-label="List of shortcuts">
+        {groups.map(([title, hint, names]) => (
+          <section key={title}>
+            <h3>{title}</h3>
+            {hint && <p className="hint">{hint}</p>}
+            <dl>{names.map((n) => <div key={n}><dt>{FULL_NAMES[n] ?? action(n).label}</dt><dd>{keys(action(n).shortcuts!)}</dd></div>)}</dl>
+          </section>
+        ))}
+        <p className="hint">Hold Ctrl or Shift and click to select several clips. Hold Alt while dragging to ignore snapping. Esc cancels a drag.</p>
+      </div>
+      <div className="dialog-buttons"><Done /></div>
     </Dialog>
   );
 }

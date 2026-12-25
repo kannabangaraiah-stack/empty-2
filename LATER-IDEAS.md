@@ -10,9 +10,9 @@ Nothing here is being built now. We pick from this list when a round begins.
 - Automatic tests on a real Windows computer (GitHub Actions).
 - Let the user turn off the single-letter shortcut G.
 - A layout that fits better when the browser is zoomed to 200%.
-
-## Notes for Round 1 (from the export checker)
-
-- Store clip positions as whole frames, never as added-up decimal seconds, so sound and picture stay in sync.
-- Keep each source's exact frame rate as a fraction (such as 30000/1001).
-- Export must refuse to write over any original file.
+- Select clips by dragging a box around them.
+- Move a dropped file's copy back to its original, to save disk space.
+- Clean up small copies of files that no project uses any more.
+- Audio fades, and a warning when the mix is too loud.
+- Let the mouse wheel scroll sideways on the timeline.
+- Group a clip with several others.

@@ -63,8 +63,8 @@ def node_is_new_enough(version: str) -> bool:
 def check_tools() -> None:
     print("Checking the tools my-editor needs...")
     missing = []
-    if sys.version_info < (3, 11):
-        missing.append(("Python", f"Python {sys.version.split()[0]} is too old. Version 3.11 or newer is needed."))
+    if sys.version_info < (3, 12):
+        missing.append(("Python", f"Python {sys.version.split()[0]} is too old. Version 3.12 or newer is needed."))
     else:
         print(f"  Python   OK ({sys.version.split()[0]})")
 

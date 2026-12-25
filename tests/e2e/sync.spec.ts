@@ -70,13 +70,16 @@ test("GO/NO-GO: two videos and two sounds stay together in the preview, and the 
     return { drawn, beeps };
   })()`) as { drawn: { frame: number; at: number; back: number; front: number; flash: boolean }[]; beeps: number[] };
 
+  const FLASHES = [30, 105, 180, 255];
   for (const d of log.drawn) {
+    expect(d.flash, `flash at ${d.frame}`).toBe(FLASHES.some((f) => d.frame >= f && d.frame < f + 3));
     expect(d.back, `back track while playing ${d.frame}`).toBe(Math.min(d.frame, 269) + 15); // At the end, the last picture stays.
     if (d.frame >= 15 && d.frame < 255) expect(d.front, `front track while playing ${d.frame}`).toBe(d.frame + 15);
   }
   const flashes = log.drawn.filter((d, n) => d.flash && !log.drawn[n - 1]?.flash);
-  expect(flashes.map((f) => f.frame)).toEqual([30, 105, 180, 255]);
-  const gaps = flashes.map((f, n) => Math.round((f.at - log.beeps[n]) * 1000));
+  expect(flashes).toHaveLength(4);
+  // A busy computer may skip the first picture of a flash, so allow for which one was seen first.
+  const gaps = flashes.map((f, n) => Math.round((f.at - log.beeps[n] - (f.frame - FLASHES[n]) / 30) * 1000));
   console.log(`Preview: ${log.drawn.length} of 270 pictures shown. Flash after beep, in milliseconds: ${gaps.join(", ")}`);
   expect(log.beeps).toHaveLength(4);
   for (const gap of gaps) { expect(gap).toBeGreaterThan(-20); expect(gap).toBeLessThan(50); }

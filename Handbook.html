@@ -19,11 +19,16 @@
 <body>
 <main>
 <h1>my-editor handbook</h1>
-<p>Round 0. You can make, name, save and reopen projects. Adding videos comes in Round 1.</p>
+<p>Round 1. You can import videos, photos and sounds, edit them on ten tracks, and export a finished video. Captions come in Round 3.</p>
 <ul>
   <li><a href="#install">Before the first start</a></li>
   <li><a href="#start">Start the editor</a></li>
   <li><a href="#stop">Stop the editor</a></li>
+  <li><a href="#first">Make your first video</a></li>
+  <li><a href="#import">Importing files</a></li>
+  <li><a href="#edit">Editing on the timeline</a></li>
+  <li><a href="#export">Exporting</a></li>
+  <li><a href="#settings">Settings</a></li>
   <li><a href="#projects">Where projects are saved</a></li>
   <li><a href="#files">Where the app's files are</a></li>
   <li><a href="#keys">Keyboard shortcuts</a></li>
@@ -46,8 +51,8 @@ winget install -e --id Git.Git</code></pre></li>
 <a href="https://www.python.org/downloads/">Python</a> (tick "Add python.exe to PATH" if it asks),
 <a href="https://nodejs.org/en/download">Node.js</a>,
 <a href="https://ffmpeg.org/download.html">FFmpeg</a> and
-<a href="https://git-scm.com/downloads">Git</a>. FFmpeg is the fiddly one, and you do not need it until Round 1.</p>
-<p>Python runs the helper program that saves your projects. Node.js prepares the screen. FFmpeg will handle video from Round 1. Git keeps a history of the app's code.</p>
+<a href="https://git-scm.com/downloads">Git</a>. FFmpeg is the fiddly one: after unzipping it, its <code>bin</code> folder must be added to the Windows PATH. If you get stuck there, ask Claude for help.</p>
+<p>Python runs the helper program that saves your projects. Node.js prepares the screen. FFmpeg reads your videos and makes the finished one. Git keeps a history of the app's code.</p>
 
 <h2 id="start">Start the editor</h2>
 <ol>
@@ -64,6 +69,49 @@ winget install -e --id Git.Git</code></pre></li>
   <li>Close the black window.</li>
 </ol>
 
+<h2 id="first">Make your first video</h2>
+<ol>
+  <li>Press <b>New</b> and give the project a name.</li>
+  <li>Press <b>Import</b> and choose some videos, photos or sounds. The editor prepares each one, which takes a moment.</li>
+  <li>Press <b>Add</b> beside a file, or drag it onto a track.</li>
+  <li>Press <b>Play</b> to watch.</li>
+  <li>Click the timeline's time bar to move the white line, called the playhead. Press <b>Split</b> to cut there. Click the part you do not want and press <b>Delete + close gap</b>.</li>
+  <li>Press <b>Export</b>. When it is done, press <b>Open folder</b> to find your video.</li>
+</ol>
+
+<h2 id="import">Importing files</h2>
+<ul>
+  <li><b>Import</b> uses your files where they are. If you later move or rename one, the Library says "Original not found". Press <b>Find file</b> and choose it again.</li>
+  <li><b>Dragging files in</b> puts a copy inside the project's <code>media</code> folder, because a browser never tells the editor where a dragged file came from. This uses more disk space. For big videos, Import is better.</li>
+  <li>Most videos, photos and sounds work, including iPhone videos and HEIC photos, and WhatsApp voice notes (.opus, .ogg, .aac, .m4a, .mp3 and .wav).</li>
+  <li>The editor makes a small copy of each file so that playing is smooth. The finished video always uses your originals.</li>
+</ul>
+
+<h2 id="edit">Editing on the timeline</h2>
+<ul>
+  <li><b>Tracks:</b> pictures on Video 3 are in front of Video 2, and Video 2 is in front of Video 1. All sounds are mixed together.</li>
+  <li><b>Move:</b> drag a clip. It can go to another track of the same kind. Esc cancels the drag.</li>
+  <li><b>Trim:</b> drag the left or right edge of a clip.</li>
+  <li><b>A video's own sound</b> is a separate clip on an Audio track, linked to the video. They move, split and delete together. <b>Unlink sound</b> separates them.</li>
+  <li><b>Select several:</b> hold Ctrl or Shift and click.</li>
+  <li><b>Snapping:</b> clips jump to nearby edges, markers and the playhead. Turn it off with the button, or hold Alt while dragging.</li>
+  <li><b>Clip settings</b> on the right: volume, mute, and how a picture fills the tall frame. Click a track's name for the track's volume and Solo.</li>
+  <li><b>Photos</b> last 3 seconds. Drag an edge to change that.</li>
+  <li>Right-click a clip or a Library file for a menu.</li>
+</ul>
+
+<h2 id="export">Exporting</h2>
+<ul>
+  <li>The finished video is 1080 x 1920, 30 frames a second, MP4 (H.264 picture, AAC sound). This suits Instagram and YouTube.</li>
+  <li>It is saved in the project's <code>exports</code> folder, unless you choose another one in Settings.</li>
+  <li>It never replaces an earlier video. A second export is called "name (2)".</li>
+  <li>You can keep editing while it runs. Those changes go into the next export.</li>
+  <li>Hidden tracks and muted sounds are left out. If a track is on Solo, only Solo tracks are heard.</li>
+</ul>
+
+<h2 id="settings">Settings</h2>
+<p>Press <b>Settings</b> at the top to change the size of the editor (90% to 150%), reduce motion, or choose where finished videos go. If playing is not smooth, press <b>Quality</b> above the preview to switch to Half. The export stays full quality.</p>
+
 <h2 id="projects">Where projects are saved</h2>
 <p>In a folder called <b>My Editor Projects</b> inside your Documents folder. If OneDrive copies your Documents to the internet, my-editor uses <code>C:\Users\your name\My Editor Projects</code> instead, so your work stays on your laptop. The <b>Open</b> window in the editor always shows the exact place.</p>
 <p>Each project is one folder:</p>
@@ -71,14 +119,16 @@ winget install -e --id Git.Git</code></pre></li>
   <tr><th scope="col">Inside the folder</th><th scope="col">What it is</th></tr>
   <tr><td><code>project.json</code></td><td>Your editing steps, as readable text</td></tr>
   <tr><td><code>project.backup.json</code></td><td>The version from the save before, used if the main file is damaged. It appears after your first change.</td></tr>
-  <tr><td><code>exports</code></td><td>Finished videos will go here later</td></tr>
-  <tr><td><code>cache</code></td><td>Temporary helper files will go here later</td></tr>
+  <tr><td><code>exports</code></td><td>Finished videos</td></tr>
+  <tr><td><code>media</code></td><td>Copies of files you dragged in. Do not delete these.</td></tr>
+  <tr><td><code>cache</code></td><td>Small copies for smooth playing. You may delete this folder while the editor is closed. It is made again when needed.</td></tr>
 </table>
 <ul>
   <li>Your original videos, photos and sounds are never changed.</li>
+  <li><b>Restore your last session</b>, on the start screen, opens the project you used last.</li>
   <li>Changes save by themselves almost at once.</li>
   <li>Renaming a project changes its name in the editor. Its folder keeps the first name.</li>
-  <li>To back up a project, copy its whole folder. The copy appears in the Open window with its folder's name beside it.</li>
+  <li>To back up a project, copy its whole folder. This does not include files you added with Import, because those stay where they are. The copy appears in the Open window with its folder's name beside it.</li>
   <li>Close the editor tab before moving or renaming a project's folder.</li>
   <li>Undo steps are kept until you close or refresh the page, or open another project.</li>
 </ul>
@@ -96,18 +146,45 @@ winget install -e --id Git.Git</code></pre></li>
 </table>
 
 <h2 id="keys">Keyboard shortcuts</h2>
+<p>These work after you click the timeline or the preview. Elsewhere, the keys keep their usual meaning. On a Mac, use Cmd instead of Ctrl.</p>
+<table>
+  <tr><th scope="col">Keys</th><th scope="col">What happens</th></tr>
+  <tr><td>Space</td><td>Play or pause</td></tr>
+  <tr><td>J, K, L</td><td>Play backwards (silent), pause, play forwards</td></tr>
+  <tr><td>Left, Right</td><td>One frame back or forward</td></tr>
+  <tr><td>Shift + Left, Shift + Right</td><td>One second back or forward</td></tr>
+  <tr><td>Up, Down</td><td>Previous or next cut</td></tr>
+  <tr><td>Home, End</td><td>Jump to the beginning or end</td></tr>
+  <tr><td>S</td><td>Split at the playhead</td></tr>
+  <tr><td>Delete</td><td>Delete, leaving a gap</td></tr>
+  <tr><td>Shift + Delete</td><td>Delete and close the gap</td></tr>
+  <tr><td>Ctrl + C, X, V, D</td><td>Copy, cut out, paste, duplicate</td></tr>
+  <tr><td>Ctrl + A</td><td>Select every clip</td></tr>
+  <tr><td>, and .</td><td>Select the previous or next clip</td></tr>
+  <tr><td>Alt + Left, Alt + Right</td><td>Move the selected clips one frame</td></tr>
+  <tr><td>Alt + Up, Alt + Down</td><td>Move the selected clips to another track</td></tr>
+  <tr><td>[ and ]</td><td>Move a clip's start or end to the playhead</td></tr>
+  <tr><td>Ctrl + Z</td><td>Undo</td></tr>
+  <tr><td>Ctrl + Shift + Z, or Ctrl + Y</td><td>Redo</td></tr>
+  <tr><td>= and -</td><td>Zoom the timeline in and out</td></tr>
+  <tr><td>\</td><td>Fit the whole video on the timeline</td></tr>
+  <tr><td>N</td><td>Snapping on or off</td></tr>
+  <tr><td>M</td><td>Add a marker</td></tr>
+  <tr><td>G</td><td>Show or hide the safe zone</td></tr>
+  <tr><td>Ctrl + S</td><td>Save now</td></tr>
+  <tr><td>Ctrl + E</td><td>Export</td></tr>
+</table>
+<p>These work everywhere:</p>
 <table>
   <tr><th scope="col">Keys</th><th scope="col">What happens</th></tr>
   <tr><td>Alt + N</td><td>New project</td></tr>
   <tr><td>Ctrl + O</td><td>Open a project</td></tr>
-  <tr><td>Ctrl + S</td><td>Save now</td></tr>
+  <tr><td>Ctrl + I</td><td>Import files</td></tr>
   <tr><td>F2</td><td>Rename the project</td></tr>
-  <tr><td>Ctrl + Z</td><td>Undo</td></tr>
-  <tr><td>Ctrl + Shift + Z, or Ctrl + Y</td><td>Redo</td></tr>
-  <tr><td>G</td><td>Show or hide the safe zone</td></tr>
   <tr><td>F1</td><td>Open this handbook</td></tr>
+  <tr><td>Shift + F1</td><td>Show all shortcuts</td></tr>
   <tr><td>Tab, then Enter</td><td>Move between buttons, then press one</td></tr>
-  <tr><td>Esc</td><td>Close a pop-up window</td></tr>
+  <tr><td>Esc</td><td>Cancel a drag, let go of a selection, or close a box</td></tr>
 </table>
 
 <h2 id="trouble">If something goes wrong</h2>
@@ -123,6 +200,10 @@ winget install -e --id Git.Git</code></pre></li>
 <p>The black window was probably closed. Leave the editor page open and double-click <code>start.bat</code>. The page saves by itself once the helper program is back.</p>
 <h3>The browser or laptop crashed</h3>
 <p>Start the editor and open your project. Your work is saved almost at once, so it should be there. If the helper program had stopped before the crash, the editor also looks for a copy kept in the browser, so use the same browser as before. The last few seconds can still be lost if everything stops at the same moment.</p>
+<h3>A file cannot be imported</h3>
+<p>The Library shows the reason. If FFmpeg was not found, install it with the steps at the top of this guide, then start the editor again.</p>
+<h3>Playing is jerky</h3>
+<p>Press <b>Quality</b> to switch to Half, and close other programs. The editor keeps sound and picture together by skipping pictures when the laptop is busy. The export never skips any.</p>
 <h3>It says it cannot find the project's folder</h3>
 <p>The folder was moved, renamed or deleted while the project was open. Choose <b>Save as a new project</b> to keep your work. If you only renamed the folder, you can choose <b>Close project</b> and open it again under its new name, and your last changes come back.</p>
 <h3>It asks about two versions</h3>

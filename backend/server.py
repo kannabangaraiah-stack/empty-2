@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import re
 import shutil
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -76,10 +77,15 @@ def refusal(request: Request) -> str | None:
 
 
 def create_app(root: Path) -> FastAPI:
-    # The automatic API pages are off: they would load files from the internet.
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     store, jobs, settings = ProjectStore(root), Jobs(), Settings(root)
-    app.state.jobs = jobs
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        yield
+        jobs.stop()
+
+    # The automatic API pages are off: they would load files from the internet.
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -169,16 +175,17 @@ def create_app(root: Path) -> FastAPI:
 
     @app.get("/api/projects/{folder}/media")
     def list_media_state(folder: str):
+        jobs.tidy(folder, store.path(folder))
         return media_state(store.open(folder)["project"], store.path(folder))
 
     @app.post("/api/projects/{folder}/media/{media_id}/prepare")
-    def remake_previews(folder: str, media_id: str, body: ImportFiles | None = None):
-        """Remakes lost preview copies. With a path, for an original that has moved."""
+    def remake_previews(folder: str, media_id: str):
+        """Remakes lost preview copies."""
         media = next((m for m in store.open(folder)["project"]["media"] if m["id"] == media_id), None)
         if not media:
             raise ProjectError("That file is not in this project.", 404)
-        path = Path(body.paths[0]) if body and body.paths else store.path(folder) / media["path"]
-        return jobs.import_file(folder, store.path(folder), path, path.name if body else media["name"], media_id)
+        path = store.path(folder)
+        return jobs.import_file(folder, path, (path / media["path"]).resolve(), media["name"], media_id)
 
     @app.get("/api/projects/{folder}/preview/{media_id}/{name}")
     def preview_file(folder: str, media_id: str, name: str):

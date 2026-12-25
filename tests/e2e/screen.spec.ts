@@ -18,18 +18,26 @@ test("shows every area, and the tracks in the right order", async ({ editor }) =
   }
 });
 
-test("unfinished buttons say so instead of pretending", async ({ editor }) => {
+test("buttons that cannot be used say why, and unfinished areas say so", async ({ editor }) => {
   await create(editor, "Honest");
-  for (const [name, round] of [["Import", "Round 1"], ["Play", "Round 1"], ["Quality: Full", "Round 1"], ["Export", "a later round"]]) {
+  for (const [name, reason] of [
+    ["Play", "Add something to the timeline first."], ["Export", "Add something to the timeline first."], ["Delete", "Click a clip on the timeline first."],
+    ["Paste", "Copy a clip first."], ["Undo", "There is nothing to undo."],
+  ]) {
     await expect(button(editor, name)).toHaveAttribute("aria-disabled", "true");
     await button(editor, name).click({ force: true });
-    await expect(editor.getByRole("status")).toHaveText(`${name.split(":")[0] === "Quality" ? "Quality: Full" : name}: Not working yet. Arrives in ${round}.`);
+    await expect(editor.getByRole("status")).toHaveText(`${name}: ${reason}`);
+  }
+  for (const tab of ["Presets", "Text", "Sounds"]) {
+    await editor.getByRole("tab", { name: tab }).click();
+    await expect(editor.getByRole("tabpanel")).toContainText("later round");
   }
 });
 
 test("every button has an icon, words and an explanation", async ({ editor }) => {
   await create(editor, "Buttons");
   for (const b of await editor.locator("button.tool").all()) {
+    await b.scrollIntoViewIfNeeded();
     await expect(b.locator("svg")).toHaveCount(1);
     expect((await b.innerText()).trim()).not.toBe("");
     await b.hover({ force: true });
@@ -45,10 +53,12 @@ for (const [width, height] of [[1024, 600], [1366, 650], [1920, 950]]) {
         const out: string[] = [];
         if (document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight) out.push("page scrolls");
         for (const el of document.querySelectorAll("button, .project, .save, .time")) {
+          if (el.closest(".tracks")) continue; // The timeline scrolls, so parts of it may be out of view.
           const r = el.getBoundingClientRect();
+          if (!r.width) continue; // Not shown at this size.
           const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
           if (!el.contains(top)) out.push(`covered: ${el.textContent}`);
-          if (parseFloat(getComputedStyle(el).fontSize) < 12) out.push(`tiny: ${el.textContent}`);
+          if (parseFloat(getComputedStyle(el).fontSize) < 14) out.push(`tiny: ${el.textContent}`);
         }
         return out;
       });
@@ -62,7 +72,7 @@ for (const [width, height] of [[1024, 600], [1366, 650], [1920, 950]]) {
 
 test("keyboard only: make, rename, undo, close and reopen", async ({ editor }) => {
   const tabTo = async (name: string) => {
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 90; i++) {
       await editor.keyboard.press("Tab");
       if ((await editor.evaluate(() => document.activeElement?.textContent?.trim())) === name) {
         const outline = await editor.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle);
@@ -100,7 +110,7 @@ test("closing a dialog gives focus back without popping up an explanation", asyn
   await editor.keyboard.type("Focus");
   await editor.keyboard.press("Enter");
   await expect(projectName(editor)).toHaveText("Focus");
-  await expect(button(editor, "New")).toBeFocused();
+  await expect(editor.getByRole("group", { name: "Timeline tracks" })).toBeFocused(); // Ready for editing.
   await editor.mouse.move(700, 300);
   await expect(editor.getByRole("tooltip")).toHaveCount(0);
   await editor.keyboard.press("Tab");

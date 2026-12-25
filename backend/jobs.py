@@ -65,6 +65,22 @@ class Jobs:
     def cancel(self, job_id: str) -> None:
         self.get(job_id).work.cancel()
 
+    def stop(self) -> None:
+        """The editor is closing: end all work now, so that nothing keeps running unseen."""
+        for job in list(self._jobs.values()):
+            job.work.cancel()
+        for worker in self._workers.values():
+            worker.shutdown(cancel_futures=True)
+
+    def tidy(self, folder: str, project_dir: Path) -> None:
+        """Clears half-made files that a crash left behind. Only ever looks inside the cache folder."""
+        if any(job["state"] in ("waiting", "working") for job in self.list(folder)):
+            return
+        cache = project_dir / "cache"
+        for leftover in [*cache.glob("*.tmp"), *cache.glob("export-*")]:
+            if leftover.is_dir() and not leftover.is_symlink():
+                shutil.rmtree(leftover, ignore_errors=True)
+
     def _add(self, job: Job, action: Callable[[Job], None]) -> Json:
         def run() -> None:
             try:

@@ -4,8 +4,10 @@ import { useEditor } from "./store";
 import { useTooltip } from "./tooltip";
 
 /** Every button: an icon, a visible word, and an explanation. */
-export function PlainButton({ icon: Icon, label, tip, shortcut, reason, primary, pressed, onClick }: {
+export function PlainButton({ icon: Icon, label, tip, shortcut, reason, primary, pressed, aria, onClick }: {
   icon: LucideIcon; label: string; tip: string; shortcut?: string; reason?: string | null; primary?: boolean; pressed?: boolean;
+  /** What a screen reader says, when the visible word alone is not clear, such as "Mute Voice 1". It must contain the word. */
+  aria?: string;
   /** Left out for a form's main button, which submits the form. */
   onClick?: () => void;
 }) {
@@ -24,6 +26,9 @@ export function PlainButton({ icon: Icon, label, tip, shortcut, reason, primary,
         // aria-disabled (not disabled) so the explanation can still be reached by mouse and keyboard.
         aria-disabled={reason ? true : undefined}
         aria-pressed={pressed}
+        aria-label={aria}
+        // Clicking a button leaves keyboard focus where it was, so timeline shortcuts keep working.
+        onMouseDown={(e) => { if (document.activeElement?.closest(".timeline, .preview")) e.preventDefault(); }}
         onClick={onClick}
         {...tooltip.props}
       >
@@ -36,8 +41,10 @@ export function PlainButton({ icon: Icon, label, tip, shortcut, reason, primary,
 }
 
 /** A button for one named action from actions.ts. */
-export function ToolButton({ name, ...look }: { name: ActionName; primary?: boolean; pressed?: boolean }) {
+export function ToolButton({ name, input, ...look }: {
+  name: ActionName; input?: unknown; primary?: boolean; pressed?: boolean; label?: string; icon?: LucideIcon; aria?: string;
+}) {
   const { icon, label, tip, shortcuts, blocked } = action(name);
   const reason = blocked?.(useEditor());
-  return <PlainButton {...{ icon, label, tip, reason }} {...look} shortcut={shortcuts?.join(" or ")} onClick={() => void run(name)} />;
+  return <PlainButton {...{ icon, label, tip, reason }} {...look} shortcut={shortcuts?.join(" or ")} onClick={() => void run(name, input)} />;
 }

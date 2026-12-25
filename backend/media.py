@@ -190,7 +190,8 @@ def prepare(path: Path, info: Info, folder: Path, work: Work, progress: Callable
         width, height = preview_size(info.width, info.height)
         outputs += [
             "-map", f"0:{info.video_stream}", "-vf", f"{STEADY},{video_filter(info, width, height)}",
-            "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-threads", "4", "-b:v", "2500k", "-qmin", "4", "-qmax", "36",
+            # One thread: more are no faster here, and on a busy computer they make this ten times slower.
+            "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-b:v", "2500k", "-qmin", "4", "-qmax", "36",
             "-g", str(KEYFRAME_EVERY), "-force_key_frames", f"expr:not(mod(n,{KEYFRAME_EVERY}))",
             "-auto-alt-ref", "0", "-lag-in-frames", "0", "-f", "ivf", f"file:{video}",
         ]

@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { local, uiScale } from "./scale";
 import { useId, useState, type FocusEvent, type MouseEvent, type ReactNode } from "react";
 
 // Only one explanation shows at a time, and any key press hides it.
@@ -12,13 +14,13 @@ export function useTooltip(content: ReactNode) {
   const [at, setAt] = useState<{ x: number; y: number; above: boolean } | null>(null);
   const hide = () => { setAt(null); if (hideCurrent === hide) hideCurrent = null; };
   const show = (e: MouseEvent<HTMLElement> | FocusEvent<HTMLElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const above = r.bottom > window.innerHeight / 2;
+    const r = local(e.currentTarget.getBoundingClientRect());
+    const above = r.bottom > window.innerHeight / uiScale() / 2;
     const half = 130;
     hideCurrent?.();
     hideCurrent = () => setAt(null);
     setAt({
-      x: Math.min(Math.max(r.left + r.width / 2, half + 8), window.innerWidth - half - 8),
+      x: Math.min(Math.max(r.left + r.width / 2, half + 8), window.innerWidth / uiScale() - half - 8),
       y: above ? r.top - 8 : r.bottom + 8,
       above,
     });
@@ -32,8 +34,10 @@ export function useTooltip(content: ReactNode) {
       onFocus: (e: FocusEvent<HTMLElement>) => { if (lastKeyWasTab) show(e); },
       onBlur: hide,
     },
-    tip: at && (
-      <span id={id} role="tooltip" className={"tip" + (at.above ? " above" : "")} style={{ left: at.x, top: at.y }}>{content}</span>
+    // Drawn on top of everything: at the top of the page, or inside the open dialog, which covers the page.
+    tip: at && createPortal(
+      <span id={id} role="tooltip" className={"tip" + (at.above ? " above" : "")} style={{ left: at.x, top: at.y }}>{content}</span>,
+      document.querySelector("dialog[open]") ?? document.querySelector(".topbar")!,
     ),
   };
 }
