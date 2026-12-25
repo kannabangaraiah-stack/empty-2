@@ -119,3 +119,15 @@ test("a lost connection does not abandon an export, and a double click starts on
   expect(started).toBe(1);
   expect(folder).toBeTruthy();
 });
+
+test("a file on a different drive has a clear note", async ({ editor, server }) => {
+  const folder = await makeSyncProject(server);
+  const { project } = await (await fetch(`${server.url}/api/projects/${folder}`)).json();
+  Object.assign(project.media[0], { path: material("tall.mp4"), pathKind: "absolute" });
+  const reply = await fetch(`${server.url}/api/projects/${folder}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project, baseRevision: project.revision, window: "test" }),
+  });
+  expect(reply.ok).toBe(true);
+  await open(editor, "Sync");
+  await expect(editor.getByText("On another drive")).toHaveCount(1);
+});

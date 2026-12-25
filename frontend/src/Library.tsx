@@ -137,6 +137,7 @@ function MediaRow({ media, used }: { media: Media; used: boolean }) {
         <span className="media-name" title={media.name}>{media.name}</span>
         <span className="hint">{length} · {used ? "Used" : "Not used"}</span>
         {missing && <span className="problem">Original not found</span>}
+        {!missing && media.pathKind === "absolute" && <span className="hint" title="Keep that drive connected, and do not move the file.">On another drive</span>}
       </span>
       {missing
         ? <ToolButton name="media.find" input={{ id: media.id }} aria={`Find file ${media.name}`} />

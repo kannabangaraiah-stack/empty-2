@@ -375,7 +375,13 @@ export const ACTIONS = define({
     run: startExport,
   },
   "export.show": { label: "Open folder", tip: "Show the finished video in its folder.", icon: FolderOpen, run: ({ id }: { id: string }) => api.showExport(id) },
-  "settings.change": { label: "Change a setting", tip: "Change a setting.", icon: SettingsIcon, run: async (change: Partial<Settings>) => set({ settings: await api.changeSettings(change) }) },
+  "settings.change": { label: "Change a setting", tip: "Change a setting.", icon: SettingsIcon,
+    run: async (change: Partial<Settings>) => {
+      const before = getState().settings;
+      set({ settings: { ...before, ...change } }); // Shown at once, and put back if it cannot be saved.
+      try { set({ settings: await api.changeSettings(change) }); } catch (error) { set({ settings: before }); throw error; }
+    },
+  },
   "settings.pickExportFolder": {
     label: "Choose folder", tip: "Choose where finished videos are saved.", icon: FolderOpen,
     run: async () => {

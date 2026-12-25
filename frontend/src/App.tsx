@@ -105,7 +105,7 @@ function Time({ total }: { total: number }) {
 
 /** Clicking an empty area, or a button that then disappears, must not leave the keyboard with nowhere to go. */
 function keepFocus() {
-  const check = (e: Event) => setTimeout(() => {
+  const look = (e: Event) => {
     const { project, dialog, question, menu } = getState();
     const now = document.activeElement;
     // After a mouse click on a button or slider the timeline gets the keyboard back. So Space plays, instead of pressing
@@ -114,7 +114,9 @@ function keepFocus() {
       && now?.matches("button:not([role=tab]), input[type=range], input[type=radio]") && !now.closest(".timeline");
     if (project && !dialog && !question && !menu && document.hasFocus() && (now === document.body || pressed))
       document.querySelector<HTMLElement>(".tracks")?.focus({ preventScroll: true });
-  });
+  };
+  // At once after a click, so that a quick key press already goes to the right place. Again after the screen has changed.
+  const check = (e: Event) => { if (e.type === "click") look(e); setTimeout(() => look(e)); };
   // Esc lets go of whatever is selected.
   const escape = (e: globalThis.KeyboardEvent) => {
     const { dialog, question, menu, selection, track, marker, gap } = getState();

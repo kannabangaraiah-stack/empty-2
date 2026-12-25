@@ -96,7 +96,7 @@ function finishImport(job: Job) {
   const same = project.media.find((m) => m.path === media.path);
   if (same) return say(`${same.name} is already in the Library.`);
   edit((p) => ({ ...p, media: [...p.media, media] }), { keepRedo: true });
-  say(`Imported ${media.name}.`);
+  say(`Imported ${media.name}.${media.pathKind === "absolute" ? " It is on a different drive, so keep that drive connected and do not move the file." : ""}`);
 }
 
 function replace(project: Project, old: string, media: Media) {
