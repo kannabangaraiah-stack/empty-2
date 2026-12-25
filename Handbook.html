@@ -27,6 +27,8 @@
   <li><a href="#first">Make your first video</a></li>
   <li><a href="#import">Importing files</a></li>
   <li><a href="#edit">Editing on the timeline</a></li>
+  <li><a href="#sound">Working with sound</a></li>
+  <li><a href="#record">Recording your voice</a></li>
   <li><a href="#export">Exporting</a></li>
   <li><a href="#settings">Settings</a></li>
   <li><a href="#projects">Where projects are saved</a></li>
@@ -103,6 +105,31 @@ winget install -e --id Git.Git</code></pre></li>
   <li>Right-click a clip or a Library file for a menu.</li>
 </ul>
 
+<h2 id="sound">Working with sound</h2>
+<p>Click a sound clip. Its settings are on the right. You can undo all of them, and your original files never change.</p>
+<ul>
+  <li><b>Speed:</b> from 0.25x to 4x. Voices keep their natural pitch. A video and its linked sound change together. Slower clips are longer, so later clips on that track may move right. From 0.5x to 2x sounds best. Beyond that, voices can sound hollow or choppy, and very slow speech can be up to about 1 frame (0.03 seconds) away from the lips. Slow videos repeat pictures, so they look less smooth.</li>
+  <li><b>Fade in and Fade out:</b> drag the small white squares at the top of a selected clip, or use the sliders.</li>
+  <li><b>Crossfade:</b> blends two sound clips that touch. Click one of them and use the Crossfade slider. If there is no spare sound around the cut, the second clip starts a little earlier, and the editor tells you.</li>
+  <li><b>Volume points:</b> double-click a sound clip to add a point, then drag it up or down. The volume glides from point to point. You can also use <b>Add point</b> and the sliders. Right-click a point to delete it.</li>
+  <li><b>Even voice level:</b> brings a voice to a comfortable, equal loudness (-16 LUFS, a measure of loudness). To do a whole Voice track at once, click the track's name first. It cannot remove noise or echo, and raising a very quiet recording also raises its background noise.</li>
+  <li><b>Lower under voice:</b> click an Audio track's name to find it. The music then gets quieter while someone speaks on a <b>Voice</b> track. Striped parts on the timeline show where. If the speech is inside a video, press <b>Unlink sound</b> and drag that sound to a Voice track.</li>
+  <li><b>Level meter:</b> the two bars above the preview show how loud your video is. The number is the loudest moment since you pressed Play. Above 0 dB the sound can crackle. <b>Turn down</b> lowers all sound tracks together. The editor never changes the loudness without telling you.</li>
+</ul>
+
+<h2 id="record">Recording your voice</h2>
+<ol>
+  <li>Move the playhead to where your voice should start, and press <b>Record voice</b>.</li>
+  <li>The first time, the browser asks to use the microphone. Choose <b>Allow</b>. Choose your microphone if you have more than one.</li>
+  <li>Press <b>Start recording</b>, speak, and press <b>Stop recording</b>. A recording can last up to 20 minutes.</li>
+  <li>Listen to it. Then choose <b>Use this recording</b>, <b>Record again</b> or <b>Throw away</b>.</li>
+</ol>
+<ul>
+  <li>The recording goes on a Voice track and into the project's <code>media</code> folder. It never replaces an older one. Undo takes it off the timeline, but the file stays in that folder.</li>
+  <li>To watch your video while you speak, tick <b>Play the video while I record</b> and wear headphones. Bluetooth headphones can make your voice a little late. If so, move the clip with Alt + Left.</li>
+  <li>Until you choose Use this recording, it is only in the browser. Closing the page loses it.</li>
+</ul>
+
 <h2 id="export">Exporting</h2>
 <ul>
   <li>The finished video is 1080 x 1920, 30 frames a second, MP4 (H.264 picture, AAC sound). Instagram and YouTube both accept this kind of file.</li>
@@ -123,7 +150,7 @@ winget install -e --id Git.Git</code></pre></li>
   <tr><td><code>project.json</code></td><td>Your editing steps, as readable text</td></tr>
   <tr><td><code>project.backup.json</code></td><td>The version from the save before, used if the main file is damaged. It appears after your first change.</td></tr>
   <tr><td><code>exports</code></td><td>Finished videos</td></tr>
-  <tr><td><code>media</code></td><td>Copies of files you dragged in. Do not delete these.</td></tr>
+  <tr><td><code>media</code></td><td>Copies of files you dragged in, and your voice recordings. Do not delete these.</td></tr>
   <tr><td><code>cache</code></td><td>Small copies for smooth playing. You may delete this folder while the editor is closed. It is made again when needed.</td></tr>
 </table>
 <ul>
@@ -173,6 +200,7 @@ winget install -e --id Git.Git</code></pre></li>
   <tr><td>\</td><td>Fit the whole video on the timeline</td></tr>
   <tr><td>N</td><td>Snapping on or off</td></tr>
   <tr><td>M</td><td>Add a marker</td></tr>
+  <tr><td>R</td><td>Record your voice: open, start, stop</td></tr>
   <tr><td>G</td><td>Show or hide the safe zone</td></tr>
   <tr><td>Ctrl + S</td><td>Save now</td></tr>
   <tr><td>Ctrl + E</td><td>Export</td></tr>
@@ -211,6 +239,8 @@ winget install -e --id Git.Git</code></pre></li>
 <p>The folder was moved, renamed or deleted while the project was open. Choose <b>Save as a new project</b> to keep your work. If you only renamed the folder, you can choose <b>Close project</b> and open it again under its new name, and your last changes come back.</p>
 <h3>It asks about two versions</h3>
 <p>The project was open in two windows and both changed it. Choose the version you want to keep.</p>
+<h3>The microphone does not work</h3>
+<p>Click the icon at the left end of the browser's address bar and allow the microphone. Then open Windows <b>Settings</b>, <b>Privacy &amp; security</b>, <b>Microphone</b>, and check that desktop apps may use it. Close other programs that use the microphone, such as a video call.</p>
 <h3>Nothing here helps</h3>
 <p>Take a picture of the black window and send it to Claude, in the chat where my-editor was made, with what you were doing.</p>
 </main>

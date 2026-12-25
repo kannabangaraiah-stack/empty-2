@@ -422,7 +422,7 @@ export const ACTIONS = define({
   },
   "voice.use": { label: "Use this recording", tip: "Save it in your project and put it on a Voice track.", icon: Check, run: useTake },
   "voice.again": { label: "Record again", tip: "Throw this recording away and make a new one.", icon: Mic, run: () => openRecorder() },
-  "voice.close": { label: "Close", tip: "Turn the microphone off. A recording that you did not use is thrown away.", icon: X, run: closeRecorder },
+  "voice.close": { label: "Close", tip: "Turn the microphone off. A recording that you did not use is thrown away.", icon: X, run: () => { closeRecorder(); say("The microphone is off."); } },
   "voice.microphone": { label: "Microphone", tip: "Choose which microphone to use.", icon: Mic, run: ({ id }: { id: string }) => openRecorder(id) },
   "voice.options": { label: "Recording options", tip: "Change how the recording is made.", icon: SettingsIcon, run: changeRecorder },
 

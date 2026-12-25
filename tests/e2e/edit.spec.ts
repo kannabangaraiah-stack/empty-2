@@ -241,7 +241,7 @@ test("track controls: mute, solo, hide, lock and volume", async ({ editor, serve
   await button(editor, "Mute Audio 1").click();
   await editor.locator("button.track-name", { hasText: "Audio 2" }).click();
   await button(editor, "Solo").click();
-  await editor.getByRole("slider", { name: /^Volume/ }).fill("50");
+  await editor.getByRole("slider", { name: /^Track volume/ }).fill("50");
   await expect.poll(() => track("audio-2")).toMatchObject({ solo: true, volume: 0.5 });
   expect(track("audio-1").muted && track("video-2").hidden && track("video-1").locked).toBe(true);
   for (let n = 0; n < 5; n++) await button(editor, "Undo").click();
