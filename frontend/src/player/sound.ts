@@ -1,4 +1,7 @@
-import { clipEnd, FPS, isSound, type Clip, type Project, type Track } from "../project";
+import { audible, percent, type Shape } from "../mix";
+import { FPS, isSound, type Clip, type Project } from "../project";
+import { say } from "../store";
+import { loadPeaks, shapesNow } from "./peaks";
 
 const SAMPLE_RATE = 48_000;
 export const SAMPLES_PER_FRAME = SAMPLE_RATE / FPS;
@@ -6,28 +9,31 @@ const BYTES_PER_SAMPLE = 4; // Two channels of 16 bits.
 const PIECE = 30; // Sound is fetched one second (30 frames) at a time.
 const AHEAD = 3 * FPS;
 const KEEP_PIECES = 60;
+const LISTEN = 4096; // Samples the level meter looks at: longer than the time between two screen updates.
 
-/** How loud each clip is after its own volume, its track's volume, mute and solo. The export uses the same rule. */
-export function loudness(project: Project): Map<string, number> {
-  const tracks = project.tracks.filter(isSound);
-  const solo = tracks.some((t) => t.solo);
-  const gain = (t: Track, c: Clip) => (t.muted || c.muted || (solo && !t.solo) ? 0 : t.volume * c.volume);
-  return new Map(tracks.flatMap((t) => t.clips.map((c) => [c.id, gain(t, c)] as const)));
-}
+/** A clip on its way to the speakers. `shape` follows fades, points and ducking. `volume` is the steady part. */
+interface Voice { clip: Clip; shape: GainNode; volume: GainNode; line: Shape }
 
 /** Plays all sound tracks through one mixer, each piece placed at an exact sample. */
 export class Sound {
   readonly context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
-  /** Everything passes through here, so tests can listen to the finished mix. */
+  /** Everything passes through here, so the level meter and tests can listen to the finished mix. */
   readonly output = this.context.createGain();
+  private meters = [0, 1].map(() => new AnalyserNode(this.context, { fftSize: LISTEN }));
+  private samples = new Float32Array(LISTEN);
   private pieces = new Map<string, Promise<AudioBuffer | null>>();
-  private gains = new Map<string, GainNode>();
+  private voices = new Map<string, Voice>();
   private playing = new Set<AudioBufferSourceNode>();
   private run = 0;
   private timer: number | undefined;
+  private from = 0;
+  private zero = 0;
 
-  constructor(private readonly address: (mediaId: string) => string) {
+  constructor(private readonly address: (mediaId: string) => string, private readonly changed: (mediaId: string) => string) {
     this.output.connect(this.context.destination);
+    const sides = this.context.createChannelSplitter(2);
+    this.output.connect(sides);
+    this.meters.forEach((meter, side) => sides.connect(meter, side));
   }
 
   /** The context time at which frame `from` is heard, once the first second of sound is ready. */
@@ -35,22 +41,40 @@ export class Sound {
     this.stop();
     const run = this.run;
     await this.context.resume();
-    const clips = project.tracks.filter(isSound).flatMap((t) => t.clips).filter((c) => clipEnd(c) > from);
-    await Promise.all(clips.filter((c) => c.start < from + PIECE).map((c) => this.piece(c.mediaId, this.first(c, from))));
+    // Ducking needs to know where the voices are.
+    if (project.tracks.some((t) => t.duck)) await Promise.all(project.tracks.filter((t) => t.kind === "voice").flatMap((t) => t.clips.map((c) => loadPeaks(c.mediaId))));
+    const lines = shapesNow(project);
+    const heardUntil = (clip: Clip) => lines.get(clip.id)!.first + lines.get(clip.id)!.curve.length - 1;
+    const clips = project.tracks.filter(isSound).flatMap((t) => t.clips).filter((c) => heardUntil(c) > from);
+    const begins = (clip: Clip) => Math.max(from, lines.get(clip.id)!.first);
+    const slow = window.setTimeout(() => { if (run === this.run) say("Preparing the sound. It will play in a moment."); }, 700);
+    await Promise.all(clips.filter((c) => begins(c) < from + PIECE).map((c) => this.piece(c, Math.floor((c.in + begins(c) - c.start) / PIECE))));
+    clearTimeout(slow);
     if (run !== this.run) return 0;
 
-    this.update(project);
-    const zero = this.context.currentTime + 0.06;
-    const next = new Map(clips.map((c) => [c.id, Math.max(from, c.start)]));
+    this.from = from;
+    this.zero = this.context.currentTime + 0.06;
+    for (const clip of clips) {
+      const shape = this.context.createGain(), volume = this.context.createGain();
+      shape.connect(volume).connect(this.output);
+      this.voices.set(clip.id, { clip, shape, volume, line: lines.get(clip.id)! });
+    }
+    const gains = audible(project);
+    for (const voice of this.voices.values()) {
+      voice.volume.gain.value = gains.get(voice.clip.id) ?? 0;
+      this.follow(voice, from, true);
+    }
+    const next = new Map(clips.map((c) => [c.id, begins(c)]));
     const schedule = () => {
-      const heard = from + (this.context.currentTime - zero) * FPS;
+      const heard = from + (this.context.currentTime - this.zero) * FPS;
       for (const clip of clips) {
+        const end = heardUntil(clip);
         let at = next.get(clip.id)!;
-        while (at < clipEnd(clip) && at < heard + AHEAD) {
+        while (at < end && at < heard + AHEAD) {
           const inFile = clip.in + at - clip.start;
           const index = Math.floor(inFile / PIECE);
-          const length = Math.min((index + 1) * PIECE - inFile, clipEnd(clip) - at);
-          void this.place(run, clip, index, inFile - index * PIECE, length, zero + (at - from) / FPS);
+          const length = Math.min((index + 1) * PIECE - inFile, end - at);
+          void this.place(run, clip, index, inFile - index * PIECE, length, this.when(at));
           at += length;
         }
         next.set(clip.id, at);
@@ -58,37 +82,59 @@ export class Sound {
     };
     schedule();
     this.timer = window.setInterval(schedule, 250);
-    return zero;
+    return this.zero;
   }
 
-  private first = (clip: Clip, from: number) => Math.floor((clip.in + Math.max(0, from - clip.start)) / PIECE);
+  /** Seconds until the first frame leaves the speakers. */
+  untilHeard = () => this.zero + (this.context.outputLatency || 0) - this.context.currentTime;
+
+  private when = (frame: number) => this.zero + (frame - this.from) / FPS;
+
+  /** Makes a clip's loudness follow its line from a frame on. The computer's sound hardware does the rest exactly. */
+  private follow({ shape, line }: Voice, frame: number, fresh = false) {
+    const from = Math.max(line.first, frame), curve = line.curve.subarray(from - line.first);
+    if (!fresh) shape.gain.cancelScheduledValues(0);
+    if (curve.length < 2) return;
+    if (from > frame || fresh) shape.gain.value = curve[0];
+    shape.gain.setValueCurveAtTime(curve, this.when(from), (curve.length - 1) / FPS);
+  }
 
   private async place(run: number, clip: Clip, index: number, offset: number, length: number, when: number) {
-    const buffer = await this.piece(clip.mediaId, index);
+    const buffer = await this.piece(clip, index);
     if (run !== this.run || !buffer) return;
     const late = Math.max(0, this.context.currentTime - when); // Only after a hiccup: join in at the right place.
     if (late >= length / FPS) return;
     const node = this.context.createBufferSource();
     node.buffer = buffer;
-    node.connect(this.gains.get(clip.id)!);
+    node.connect(this.voices.get(clip.id)!.shape);
     node.start(when + late, offset / FPS + late, length / FPS - late);
     this.playing.add(node);
     node.onended = () => this.playing.delete(node);
   }
 
-  private piece(mediaId: string, index: number): Promise<AudioBuffer | null> {
-    const key = `${mediaId}/${index}`;
+  /** Where a clip's sound comes from: the plain copy, or a faster, slower or evened-out version of it. */
+  private source = ({ mediaId, speed, even }: Clip) =>
+    percent(speed) === 100 && !even ? `${this.address(mediaId)}/audio.pcm`
+      : `${this.changed(mediaId)}?speed=${percent(speed) / 100}${even ? `&even=${encodeURIComponent(JSON.stringify(even))}` : ""}`;
+
+  /** Starts making a clip's version early, so that Play does not have to wait for it. */
+  prepare(project: Project) {
+    for (const clip of project.tracks.filter(isSound).flatMap((t) => t.clips)) if (percent(clip.speed) !== 100 || clip.even) void this.piece(clip, Math.floor(clip.in / PIECE));
+  }
+
+  private piece(clip: Clip, index: number): Promise<AudioBuffer | null> {
+    const source = this.source(clip), key = `${source}#${index}`;
     let piece = this.pieces.get(key);
     if (piece) this.pieces.delete(key); // Put back below as the most recently used.
-    piece ??= this.fetchPiece(mediaId, index).catch(() => (this.pieces.delete(key), null));
+    piece ??= this.fetchPiece(source, index).catch(() => (this.pieces.delete(key), null));
     this.pieces.set(key, piece);
     if (this.pieces.size > KEEP_PIECES) this.pieces.delete(this.pieces.keys().next().value!);
     return piece;
   }
 
-  private async fetchPiece(mediaId: string, index: number): Promise<AudioBuffer | null> {
+  private async fetchPiece(source: string, index: number): Promise<AudioBuffer | null> {
     const size = PIECE * SAMPLES_PER_FRAME * BYTES_PER_SAMPLE;
-    const reply = await fetch(`${this.address(mediaId)}/audio.pcm`, { headers: { Range: `bytes=${index * size}-${(index + 1) * size - 1}` } });
+    const reply = await fetch(source, { headers: { Range: `bytes=${index * size}-${(index + 1) * size - 1}` } });
     if (reply.status === 416) return null; // Past the end of the sound: silence.
     if (reply.status !== 206) throw new Error("The sound could not be read.");
     const samples = new Int16Array(await reply.arrayBuffer());
@@ -100,17 +146,33 @@ export class Sound {
     return buffer;
   }
 
-  /** Volume, mute and solo changes are heard at once, without restarting. */
+  /** A preview copy was remade, so what was loaded from it is out of date. */
+  forget(mediaId: string) {
+    for (const key of this.pieces.keys()) if (key.includes(`/${mediaId}`)) this.pieces.delete(key);
+  }
+
+  /** Changes to volume, mute, solo, fades, points and ducking are heard at once, without restarting. */
   update(project: Project) {
-    for (const [id, gain] of loudness(project)) {
-      let node = this.gains.get(id);
-      if (!node) {
-        node = this.context.createGain();
-        node.connect(this.output);
-        this.gains.set(id, node);
-      }
-      node.gain.value = gain;
+    const gains = audible(project), lines = shapesNow(project);
+    // The next frame border that is safely in the future.
+    const soon = Math.ceil(this.from + (this.context.currentTime + 0.02 - this.zero) * FPS);
+    for (const voice of this.voices.values()) {
+      voice.volume.gain.value = gains.get(voice.clip.id) ?? 0;
+      const line = lines.get(voice.clip.id);
+      if (!line || line === voice.line) continue;
+      voice.line = line;
+      this.follow(voice, Math.max(this.from, soon));
     }
+  }
+
+  /** The loudest sample just now, left and right. 1 is the most that a sound file can hold. */
+  levels(): number[] {
+    return this.meters.map((meter) => {
+      meter.getFloatTimeDomainData(this.samples);
+      let top = 0;
+      for (const sample of this.samples) top = Math.max(top, Math.abs(sample));
+      return top;
+    });
   }
 
   stop() {
@@ -118,7 +180,7 @@ export class Sound {
     clearInterval(this.timer);
     this.playing.forEach((node) => { node.onended = null; node.stop(); node.disconnect(); });
     this.playing.clear();
-    this.gains.forEach((node) => node.disconnect());
-    this.gains.clear();
+    this.voices.forEach(({ shape, volume }) => { shape.disconnect(); volume.disconnect(); });
+    this.voices.clear();
   }
 }

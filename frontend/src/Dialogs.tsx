@@ -223,7 +223,7 @@ const FULL_NAMES: Partial<Record<ActionName, string>> = {
   "playback.previousCut": "Previous cut", "playback.nextCut": "Next cut", "playback.start": "Jump to the beginning", "playback.end": "Jump to the end",
   "clip.deleteAndClose": "Delete and close gap", "clip.cut": "Cut out (then paste)", "clip.trimStart": "Trim the start to the playhead",
   "clip.trimEnd": "Trim the end to the playhead", "timeline.snapping": "Snapping on or off", "timeline.fit": "Fit the whole video on the timeline",
-  "marker.add": "Add a marker",
+  "marker.add": "Add a marker", "voice.record": "Record your voice: open, start, stop",
 };
 
 function ShortcutsDialog() {

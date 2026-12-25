@@ -1,13 +1,17 @@
 /** Follows the helper program's background work: imports, remaking preview copies, and exports. */
 import { api, type Job } from "./api";
 import { player } from "./player/player";
-import type { Media, Project } from "./project";
+import { clipEnd, timeText, type Evened, type Media, type Project } from "./project";
 import { edit, getState, onChange, save, say, set } from "./store";
-import { followsRules } from "./timeline";
+import { addMedia, changeClips, findClip, followsRules } from "./timeline";
 
 const POLL_MS = 400;
 /** Imports that take the place of a file that went missing: job id, then the old media id. */
 const replacing = new Map<string, string>();
+/** Your recordings on their way into the project: job id, then the frame where they start. */
+const recordings = new Map<string, number>();
+/** Voices being measured: job id, then the clips to even out. */
+const voices = new Map<string, string[]>();
 const RETRY_MS = 3000;
 let folder: string | null = null;
 let visit = 0;
@@ -18,6 +22,7 @@ const handled = new Set<string>();
 
 const isActive = (job: Job) => job.state === "waiting" || job.state === "working";
 export const exportJob = (jobs: Job[]) => jobs.findLast((j) => j.kind === "export");
+export const levelJob = (jobs: Job[]) => jobs.find((j) => j.kind === "level" && isActive(j));
 export const importJobs = (jobs: Job[]) => jobs.filter((j) => j.kind === "import");
 
 /** When a project opens: check its files, remake lost preview copies, and pick up work that is still going. */
@@ -54,13 +59,16 @@ async function poll(): Promise<void> {
   try {
     const jobs = await api.jobs(asked);
     if (asked === folder) {
-      for (const job of jobs) if (job.state === "done" && job.kind === "import") finishImport(job);
+      for (const job of jobs) {
+        if (job.state === "done" && job.kind === "import") finishImport(job);
+        if (job.kind === "level" && !isActive(job)) finishLevel(job);
+      }
       const before = getState().jobs;
       const known = new Set(jobs.map((j) => j.id));
       // Work that was going and is now unknown: the helper program was restarted.
       const lost = before.filter((j) => isActive(j) && !known.has(j.id) && !handled.has(j.id))
         .map((j) => ({ ...j, state: "failed" as const, message: "This was interrupted, because the editor's helper program stopped. Please try again." }));
-      set({ jobs: [...jobs.filter((j) => !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))), ...lost, ...before.filter((j) => j.state === "failed" && !known.has(j.id))] });
+      set({ jobs: [...jobs.filter((j) => j.kind === "level" ? isActive(j) : !(j.kind === "import" && (j.state === "done" || j.state === "cancelled"))), ...lost, ...before.filter((j) => j.state === "failed" && !known.has(j.id))] });
       const was = exportJob(before), now = exportJob(jobs);
       if (was && now && isActive(was) && now.state === "done") { chime(); say(`Export finished: ${now.result.name}`); }
       if (was && now && isActive(was) && now.state === "failed") say(now.message, true);
@@ -95,8 +103,71 @@ function finishImport(job: Job) {
   if (old) return replace(project, old, media);
   const same = project.media.find((m) => m.path === media.path);
   if (same) return say(`${same.name} is already in the Library.`);
+  const start = recordings.get(job.id);
+  recordings.delete(job.id);
+  if (start !== undefined) return placeRecording(media, start);
   edit((p) => ({ ...p, media: [...p.media, media] }), { keepRedo: true });
   say(`Imported ${media.name}.${media.pathKind === "absolute" ? " It is on a different drive, so keep that drive connected and do not move the file." : ""}`);
+}
+
+/** Puts a new recording on a Voice track. One Undo takes back all of it. */
+function placeRecording(media: Media, start: number) {
+  const known = { ...getState().project!, media: [...getState().project!.media, media] };
+  const open = known.tracks.filter((t) => t.kind === "voice" && !t.locked);
+  const track = open.find((t) => !t.clips.some((c) => c.start < start + media.audioFrames && clipEnd(c) > start)) ?? open[0];
+  if (!track) {
+    edit(() => known);
+    return say(`${media.name} is in the Library. It is not on the timeline, because all Voice tracks are locked.`, true);
+  }
+  const added = addMedia(known, media.id, track.id, start);
+  edit(() => added.project, { select: added.select });
+  const { clip } = findClip(added.project, added.select[0])!;
+  say(`Added ${media.name} to ${track.name}, at ${timeText(clip.start, true)}.${clip.start !== start ? " Its own place was taken, so it went to the nearest free spot." : ""}`);
+}
+
+export async function importRecording(sound: Blob, start: number) {
+  const into = folder, { project } = getState();
+  if (!into || !project) throw new Error("Open a project first.");
+  let n = 1;
+  while (project.media.some((m) => m.name === `Voice-over ${n}.wav`)) n++;
+  const job = await api.upload(into, new File([sound], `Voice-over ${n}.wav`));
+  recordings.set(job.id, start);
+  void poll();
+}
+
+export async function evenOut(ids: string[]) {
+  const into = folder, { project } = getState();
+  if (!into || !project) return;
+  // The helper program reads the project file, so it has to know about the newest sounds.
+  if (!(await save()) || into !== folder) return;
+  const media = [...new Set(ids.map((id) => findClip(project, id)?.clip.mediaId).filter((id) => id !== undefined))];
+  const job = await api.even(into, media);
+  if (into !== folder) return;
+  voices.set(job.id, ids);
+  set({ jobs: [...getState().jobs, job] });
+  say("Listening to your voice clips to measure how loud they are.");
+  await poll();
+}
+
+function finishLevel(job: Job) {
+  if (handled.has(job.id)) return;
+  handled.add(job.id);
+  void api.forget(job.id).catch(() => {});
+  const wanted = new Set(voices.get(job.id));
+  voices.delete(job.id);
+  if (job.state === "failed") return say(job.message, true);
+  if (job.state !== "done" || !wanted.size) return;
+  const measured = job.result as unknown as Record<string, Evened>;
+  try {
+    let count = 0;
+    edit((p) => {
+      let next = p;
+      for (const track of p.tracks) for (const clip of track.clips)
+        if (wanted.has(clip.id) && measured[clip.mediaId]) { next = changeClips(next, [clip.id], { even: measured[clip.mediaId] }); count++; }
+      return next;
+    });
+    if (count) say(`${count === 1 ? "This voice clip is" : `${count} voice clips are`} now at an even level. Undo brings the old level back.`);
+  } catch (problem) { say((problem as Error).message, true); } // For example, a track was locked meanwhile.
 }
 
 function replace(project: Project, old: string, media: Media) {

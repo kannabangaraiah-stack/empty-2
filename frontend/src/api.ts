@@ -5,11 +5,11 @@ export interface ProjectSummary { folder: string; name: string; savedAt: string;
 export interface MediaState { id: string; original: boolean; ready: boolean }
 export interface Settings { uiSize: number; reduceMotion: boolean; exportFolder: string }
 export interface Job {
-  id: string; kind: "import" | "export"; folder: string; name: string;
+  id: string; kind: "import" | "export" | "level"; folder: string; name: string;
   state: "waiting" | "working" | "done" | "failed" | "cancelled";
   progress: number; secondsLeft: number | null; message: string;
   /** A finished import gives a Media. A finished export gives the file, its name and size. */
-  result: Partial<Media> & { file?: string; bytes?: number };
+  result: Partial<Media> & { file?: string; bytes?: number; tooLoudAt?: number | null; loudest?: number };
 }
 export interface Health { projectsFolder: string; ffmpeg: boolean }
 
@@ -53,6 +53,8 @@ export const api = {
   files: (folder: string) => call<MediaState[]>("GET", `${at(folder)}/media`),
   prepare: (folder: string, mediaId: string) => call<Job>("POST", `${at(folder)}/media/${mediaId}/prepare`),
   preview: (folder: string, mediaId: string, name: string) => `${at(folder)}/preview/${mediaId}/${name}`,
+  /** Measures how loud these files are, for "Even voice level". */
+  even: (folder: string, media: string[]) => call<Job>("POST", `${at(folder)}/even`, { media }),
   jobs: (folder: string) => call<Job[]>("GET", `${at(folder)}/jobs`),
   export: (folder: string) => call<Job>("POST", `${at(folder)}/export`),
   cancel: (job: string) => call<null>("POST", `/api/jobs/${job}/cancel`),

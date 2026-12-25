@@ -10,7 +10,8 @@ type Group = { frames: Promise<ImageBitmap[]>; ready: ImageBitmap[] | null; used
 
 const FILE_HEADER = 32;
 const FRAME_HEADER = 12;
-const KEEP_GROUPS = 4; // Groups of 10 pictures: the one playing and the next three. Each picture takes about 2 MB of memory.
+const KEEP_GROUPS = 4; // At normal speed. Fast clips need more.
+// Groups of 10 pictures: the one playing and the next three. Each picture takes about 2 MB of memory.
 
 export class VideoFrames {
   private contents: Promise<Contents & { offsets: number[] }>;
@@ -18,8 +19,10 @@ export class VideoFrames {
   private groups = new Map<number, Group>();
   private clock = 0;
   private closed = false;
+  private readonly keep: number;
 
-  constructor(private readonly address: string) {
+  constructor(private readonly address: string, speed: number) {
+    this.keep = Math.ceil(KEEP_GROUPS * Math.min(2, Math.max(1, speed)));
     this.contents = fetch(`${address}/video.json`).then(async (reply) => {
       if (!reply.ok) throw new Error("The preview copy is missing.");
       const contents = (await reply.json()) as Contents;
@@ -61,7 +64,7 @@ export class VideoFrames {
   }
 
   private forgetOldest() {
-    while (this.groups.size > KEEP_GROUPS) {
+    while (this.groups.size > this.keep) {
       const [index, group] = [...this.groups].reduce((a, b) => (a[1].used < b[1].used ? a : b));
       this.groups.delete(index);
       group.ready?.forEach((f) => f.close());

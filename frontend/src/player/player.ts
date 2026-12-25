@@ -1,19 +1,23 @@
 import { useSyncExternalStore } from "react";
 import { clipEnd, findMedia, FPS, totalFrames, type Clip, type Media, type Project } from "../project";
+import { sourceFrame } from "../mix";
 import { drawPicture, type Layer } from "./draw";
 import { VideoFrames } from "./frames";
+import { forgetPeaks } from "./peaks";
 import { Sound } from "./sound";
 
 export type Direction = 1 | -1;
 
-/** What has to restart playback when it changes. Volumes are left out: those are applied while playing. */
+/** What has to restart playback when it changes. Volumes, fades and points are left out: those are applied while playing. */
 const layoutOf = (project: Project) =>
-  JSON.stringify([project.id, project.tracks.map((t) => t.clips.map((c) => [c.id, c.mediaId, c.start, c.length, c.in]))]);
+  JSON.stringify([project.id, project.tracks.map((t) => t.clips.map((c) => [c.id, c.mediaId, c.start, c.length, c.in, c.speed, c.even, c.crossfade]))]);
 
 /**
  * Plays the timeline. Sound is the master clock: the computer's sound hardware counts samples exactly, and every
  * picture is chosen by asking "which frame is being heard right now?". So sound and picture cannot drift apart.
  */
+const MOST_AHEAD = 60; // Pictures of a file that are made ready early. VideoFrames keeps just enough groups for this.
+
 class Player {
   frame = 0;
   playing: Direction | 0 = 0;
@@ -33,6 +37,17 @@ class Player {
 
   subscribe = (tell: () => void) => { this.listeners.add(tell); return () => { this.listeners.delete(tell); }; };
   private tell() { this.listeners.forEach((l) => l()); }
+
+  /** The loudest left or right sample since Play was pressed. Above 1 it does not fit in a sound file. */
+  loudest = 0;
+  /** How loud it is right now, for the level meter. */
+  levels(): number[] {
+    if (this.playing !== 1 || !this.sound) return [0, 0];
+    const now = this.sound.levels();
+    this.loudest = Math.max(this.loudest, ...now);
+    return now;
+  }
+  private mix = () => (this.sound ??= new Sound(this.address, (id) => `/api/projects/${encodeURIComponent(this.folder)}/sound/${id}`));
 
   private address = (mediaId: string) => `/api/projects/${encodeURIComponent(this.folder)}/preview/${mediaId}`;
   private folder = "";
@@ -66,6 +81,7 @@ class Player {
       if (this.frame > end) this.seek(end);
       if (this.playing === 1 && !moved) this.sound?.update(project);
       else if (this.playing === 1) void this.play(1);
+      else if (moved && this.sound) this.sound.prepare(project);
     }
     if (!this.playing) void this.show();
   }
@@ -77,6 +93,8 @@ class Player {
     this.images.delete(mediaId);
     this.readyImages.get(mediaId)?.close();
     this.readyImages.delete(mediaId);
+    this.sound?.forget(mediaId);
+    forgetPeaks(mediaId);
     void this.show();
   }
 
@@ -97,6 +115,7 @@ class Player {
     const run = ++this.run;
     if (direction === 1 && this.frame >= end) this.frame = 0;
     if (direction === -1 && this.frame <= 0) { this.pause(); return; }
+    if (this.playing !== direction) this.loudest = 0;
     this.playing = direction;
     this.tell();
     const from = this.frame;
@@ -105,7 +124,7 @@ class Player {
 
     let position: () => number;
     if (direction === 1) {
-      const sound = (this.sound ??= new Sound(this.address));
+      const sound = this.mix();
       const zero = await sound.start(project, from);
       if (run !== this.run) return;
       sound.update(this.project!); // Mute or volume may have changed while the sound was loading.
@@ -158,7 +177,7 @@ class Player {
 
   private video(clip: Clip): VideoFrames {
     let video = this.videos.get(clip.id);
-    if (!video) this.videos.set(clip.id, (video = new VideoFrames(this.address(clip.mediaId))));
+    if (!video) this.videos.set(clip.id, (video = new VideoFrames(this.address(clip.mediaId), clip.speed)));
     return video;
   }
 
@@ -182,7 +201,7 @@ class Player {
   private load(frame: number): Promise<unknown> {
     const last = Math.min(frame, totalFrames(this.project) - 1);
     return Promise.all(this.visible(frame).map(({ clip, media }) =>
-      media.kind === "image" ? this.image(media.id) : this.video(clip).load(clip.in + last - clip.start).catch(() => {})));
+      media.kind === "image" ? this.image(media.id) : this.video(clip).load(sourceFrame(clip.in + last - clip.start, clip.speed)).catch(() => {})));
   }
 
   /** Lets go of clips that are not near the playhead. Otherwise a long project would fill the laptop's memory. */
@@ -201,7 +220,16 @@ class Player {
       if (at < 0 || at >= totalFrames(this.project)) continue;
       for (const { clip, media } of this.visible(at)) {
         if (media.kind === "image") void this.image(media.id);
-        else this.video(clip).now(clip.in + at - clip.start);
+        else if (ahead * clip.speed <= MOST_AHEAD) this.video(clip).now(sourceFrame(clip.in + at - clip.start, clip.speed));
+      }
+    }
+    // Fast clips jump over many pictures, so the ones in between have to be asked for as well.
+    for (const { clip, media } of this.visible(frame)) {
+      if (clip.speed <= 1 || media.kind === "image") continue;
+      const now = sourceFrame(clip.in + frame - clip.start, clip.speed), last = sourceFrame(clip.in + clip.length - 1, clip.speed);
+      for (let more = 10; more <= Math.min(MOST_AHEAD, 30 * clip.speed); more += 10) {
+        const wanted = now + more * direction;
+        if (wanted >= 0 && wanted <= last) this.video(clip).now(wanted);
       }
     }
   }
@@ -213,7 +241,7 @@ class Player {
     const at = Math.min(frame, totalFrames(this.project) - 1);
     const layers: Layer[] = [];
     for (const { clip, media } of this.visible(frame)) {
-      const picture = media.kind === "image" ? this.readyImages.get(media.id) : this.video(clip).now(clip.in + at - clip.start);
+      const picture = media.kind === "image" ? this.readyImages.get(media.id) : this.video(clip).now(sourceFrame(clip.in + at - clip.start, clip.speed));
       if (!picture) return false;
       layers.push({ picture, width: media.width, height: media.height, fit: clip.fit });
     }

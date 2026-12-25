@@ -4,11 +4,14 @@ import { run, timelineView } from "./actions";
 import { api } from "./api";
 import { DRAG_TYPE, dragged } from "./Library";
 import { openMenu } from "./Menu";
+import { join, levelAt, sourceFrame, type Shape } from "./mix";
+import { peaksNow, shapesNow, voicesNow } from "./player/peaks";
 import { player, usePlayhead, usePlaying } from "./player/player";
 import { clipEnd, findMedia, FPS, isSound, timeText, totalFrames, type Clip, type Media, type Project, type Track } from "./project";
 import { uiScale } from "./scale";
-import { getState, set, useEditor } from "./store";
-import { addMedia, findClip, findGap, IMAGE_FRAMES, moveClips, NO_CONTROLS, snap, trimClip, withLinks } from "./timeline";
+import { useRecorder } from "./recorder";
+import { getState, say, set, useEditor } from "./store";
+import { addMedia, changeFade, findClip, findGap, IMAGE_FRAMES, moveClips, NO_CONTROLS, putPoint, snap, speedText, trimClip, withLinks } from "./timeline";
 import { ToolButton } from "./ToolButton";
 import { useTooltip } from "./tooltip";
 
@@ -21,11 +24,13 @@ const EMPTY_TRACKS: Track[] = [
 ];
 const TRACK_ICONS: Record<string, LucideIcon> = { captions: Captions, video: Film, voice: Mic, audio: AudioLines };
 const HEADER = 236; // Width of the track names, in screen points. The same number is in styles.css.
+const VOLUME_SCALE = 38; // Percent of a clip's height for 100% volume.
+const DOUBLE_CLICK_MS = 450;
 const SNAP_REACH = 8; // Screen points.
 const CLIP_MENU = ["clip.split", "clip.copy", "clip.cut", "clip.duplicate", "clip.toggleSound", "clip.unlink", "clip.delete", "clip.deleteAndClose"] as const;
 
 /** A drag that has not been dropped yet: what the project would look like, and what to do when it is dropped. */
-interface Drag { project: Project; snapAt: number | null; drop: () => void }
+interface Drag { project: Project; snapAt: number | null; drop: () => void; clip?: string; label?: string }
 
 export function Timeline() {
   const { project, zoom, snapping, marker, gap } = useEditor();
@@ -33,7 +38,12 @@ export function Timeline() {
   const [view, setView] = useState({ left: 0, width: 800 });
   const [drag, setDrag] = useState<Drag | null>(null);
   const [ghost, setGhost] = useState<{ track: string; start: number; length: number; problem: string | null } | null>(null);
+  const lastPress = useRef({ clip: "", at: 0, x: 0 });
+  const { phase } = useRecorder();
   const shown = drag?.project ?? project;
+  const lines = shown && shapesNow(shown);
+  const voices = shown ? voicesNow(shown) : [];
+  const known = new Map(shown?.media.map((m) => [m.id, m]));
   const end = totalFrames(project);
   const width = Math.max(end * zoom + view.width / 2, view.width);
 
@@ -83,7 +93,10 @@ export function Timeline() {
     }
     if (!wasSelected) run("clip.select", { ids: pair });
     const el = scroller.current!; // Not the clip itself: it is redrawn elsewhere when it changes track.
-    const edge = (e.target as HTMLElement).dataset.edge as "start" | "end" | undefined;
+    const { edge, fade, point } = (e.target as HTMLElement).dataset as { edge?: "start" | "end"; fade?: "in" | "out"; point?: string };
+    const tall = (e.target as HTMLElement).closest(".clip")!.getBoundingClientRect().height;
+    const again = lastPress.current.clip === clip.id && e.timeStamp - lastPress.current.at < DOUBLE_CLICK_MS && Math.abs(e.clientX - lastPress.current.x) < 5;
+    lastPress.current = { clip: again ? "" : clip.id, at: e.timeStamp, x: e.clientX };
     const ids = [clip.id, ...getState().selection.filter((id) => id !== clip.id)];
     const from = { x: e.clientX, scroll: scroller.current!.scrollLeft };
     const start = getState().project!;
@@ -100,6 +113,25 @@ export function Timeline() {
     const move = (m: globalThis.PointerEvent) => {
       if (!latest && Math.abs(m.clientX - from.x) < 4 && Math.abs(m.clientY - e.clientY) < 4) return;
       const raw = Math.round(((m.clientX - from.x) / uiScale() + scroller.current!.scrollLeft - from.scroll) / zoom);
+      try {
+        if (fade) {
+          const frames = clip[fade === "in" ? "fadeIn" : "fadeOut"] + (fade === "in" ? raw : -raw);
+          const next = changeFade(start, [clip.id], fade, frames);
+          const now = findClip(next, clip.id)!.clip[fade === "in" ? "fadeIn" : "fadeOut"];
+          setDrag(latest = { project: next, snapAt: null, clip: clip.id, label: `Fade ${fade} ${(now / FPS).toFixed(1)} s`, drop: () => run("clip.fade", { edge: fade, frames: now, ids: [clip.id] }) });
+          return;
+        }
+        if (point !== undefined) {
+          const from = Number(point), old = clip.points.find((p) => p.at === from)!;
+          const volume = Math.max(0, Math.min(2, Math.round((old.volume - ((m.clientY - e.clientY) / tall) * (100 / VOLUME_SCALE)) * 20) / 20));
+          const next = putPoint(start, clip.id, from + raw, volume, from);
+          setDrag(latest = { project: next, snapAt: null, clip: clip.id, label: `Volume ${Math.round(volume * 100)}%`, drop: () => run("point.move", { id: clip.id, from, at: from + raw, volume }) });
+          return;
+        }
+      } catch (refusal) {
+        latest = { project: start, snapAt: null, drop: () => say((refusal as Error).message, true) };
+        return;
+      }
       const moving = withLinks(start, ids);
       const clips = moving.map((id) => findClip(start, id)!.clip);
       const edges = edge ? [(edge === "start" ? clip.start : clipEnd(clip)) + raw] : clips.flatMap((c) => [c.start + raw, clipEnd(c) + raw]);
@@ -125,6 +157,7 @@ export function Timeline() {
       if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
       setDrag(null);
       if (drop && latest) latest.drop();
+      else if (drop && again && point === undefined && isSound(findClip(start, clip.id)!.track)) run("point.add", { id: clip.id, at: Math.min(clip.in + clip.length, Math.max(clip.in, frameAt(from.x) - clip.start + clip.in)) });
       else if (drop && wasSelected) run("clip.select", { ids: pair }); // A plain click on one of several selected clips.
     };
     const up = () => finish(true);
@@ -168,6 +201,7 @@ export function Timeline() {
         <ToolButton name="clip.split" /><ToolButton name="clip.delete" /><ToolButton name="clip.deleteAndClose" />
         <ToolButton name="clip.copy" /><ToolButton name="clip.cut" /><ToolButton name="clip.paste" /><ToolButton name="clip.duplicate" />
         <span className="spacer" />
+        <ToolButton name="voice.record" pressed={phase !== "off"} label={phase === "recording" ? "Stop recording" : "Record voice"} />
         <ToolButton name="marker.add" />
         <ToolButton name="timeline.snapping" pressed={snapping} />
         <ToolButton name="timeline.zoomOut" /><ToolButton name="timeline.zoomIn" /><ToolButton name="timeline.fit" />
@@ -204,7 +238,12 @@ export function Timeline() {
                   onContextMenu={(e) => { if (e.target === e.currentTarget && project) { chooseGap(track, e.clientX); openMenu(e, "Empty space", [{ name: "gap.close" }, { name: "clip.paste" }]); } }}>
                   {track.kind === "captions" && <span className="lane-note">Captions arrive in Round 3</span>}
                   {chosenGap && gap?.track === track.id && !drag && <span className="gap" style={{ left: chosenGap.start * zoom, width: chosenGap.length * zoom }} />}
-                  {track.clips.map((clip) => <ClipBox key={clip.id} clip={clip} track={track} media={findMedia(shown!, clip.mediaId)} zoom={zoom} grab={grab} dragging={!!drag} />)}
+                  {track.clips.map((clip) => <ClipBox key={clip.id} clip={clip} track={track} media={findMedia(shown!, clip.mediaId)} zoom={zoom} grab={grab} dragging={!!drag && !drag.label} hidden={join(track.clips[track.clips.indexOf(clip) - 1], clip, known).after * zoom} line={lines?.get(clip.id)} label={drag?.clip === clip.id ? drag.label : undefined} />)}
+                  {isSound(track) && track.clips.map((clip, n) => {
+                    const { before, after } = join(track.clips[n - 1], clip, known);
+                    return before + after > 0 && <span key={clip.id} className="crossfade" title={`Crossfade, ${((before + after) / FPS).toFixed(1)} s`} style={{ left: (clip.start - before) * zoom, width: (before + after) * zoom }} />;
+                  })}
+                  {track.duck && track.kind === "audio" && voices.map(([first, last]) => <span key={first} className="ducked" title="Quieter here, because of a voice" style={{ left: first * zoom, width: (last - first) * zoom }} />)}
                   {ghost?.track === track.id && <span className={"ghost" + (ghost.problem ? " problem" : "")} style={{ left: ghost.start * zoom, width: ghost.length * zoom }}>{ghost.problem}</span>}
                 </div>
               </li>
@@ -277,69 +316,87 @@ function TrackHeader({ track, active }: { track: Track; active: boolean }) {
   );
 }
 
-function ClipBox({ clip, track, media, zoom, grab, dragging }: {
-  clip: Clip; track: Track; media?: Media; zoom: number; dragging: boolean; grab: (e: PointerEvent<HTMLElement>, clip: Clip) => void;
+function ClipBox({ clip, track, media, zoom, grab, dragging, line, label, hidden }: {
+  /** Screen points at the start that a crossfade covers. */
+  hidden: number;
+  line?: Shape; label?: string; clip: Clip; track: Track; media?: Media; zoom: number; dragging: boolean; grab: (e: PointerEvent<HTMLElement>, clip: Clip) => void;
 }) {
   const { project, selection, folder, files } = useEditor();
   // A video shows that its own sound is off, because the sound's track may be out of view.
   const muted = clip.muted || (!!clip.link && !!project?.tracks.some((t) => t.clips.some((c) => c.link === clip.link && c.muted)));
   const selected = selection.includes(clip.id);
   const sound = isSound(track);
+  const extras = [clip.speed !== 1 && speedText(clip.speed), clip.even && "even level"].filter(Boolean);
   const width = clip.length * zoom;
   const ready = files[clip.mediaId]?.ready;
   const picture = !sound && ready && media ? `url("${api.preview(folder!, clip.mediaId, "thumb.webp")}")` : undefined;
   return (
     <button type="button" data-clip={clip.id} className={"clip" + (selected ? " selected" : "") + (clip.muted ? " muted" : "") + (dragging && selected ? " dragging" : "")}
       style={{ left: clip.start * zoom, width }} aria-pressed={selected} tabIndex={selected || (!selection.length && track.clips[0] === clip) ? 0 : -1}
-      aria-label={`${media?.name ?? "Missing file"}${sound ? ", sound" : ""}, on ${track.name}, at ${timeText(clip.start)}, lasts ${timeText(clip.length)}${muted ? ", muted" : ""}${track.locked ? ", locked" : ""}${track.hidden ? ", hidden" : ""}`}
+      aria-label={`${media?.name ?? "Missing file"}${sound ? ", sound" : ""}, on ${track.name}, at ${timeText(clip.start)}, lasts ${timeText(clip.length)}${muted ? ", muted" : ""}${extras.map((x) => `, ${x}`).join("")}${track.locked ? ", locked" : ""}${track.hidden ? ", hidden" : ""}`}
       onPointerDown={(e) => grab(e, clip)}
       onClick={(e) => { if (e.detail === 0) run("clip.select", { ids: withLinks(getState().project!, [clip.id]) }); }}
-      onContextMenu={(e) => { if (!selected) run("clip.select", { ids: withLinks(getState().project!, [clip.id]) }); openMenu(e, "Clip", CLIP_MENU.map((name) => ({ name }))); }}>
-      {sound && ready && media && <Waveform folder={folder!} clip={clip} width={width} />}
+      onContextMenu={(e) => { if (!selected) run("clip.select", { ids: withLinks(getState().project!, [clip.id]) }); const { point } = (e.target as HTMLElement).dataset;
+        openMenu(e, "Clip", [...(point ? [{ name: "point.delete" as const, input: { id: clip.id, at: Number(point) } }] : []), ...CLIP_MENU.map((name) => ({ name })), ...(sound ? [{ name: "clip.even" as const }, { name: "point.add" as const }] : [])]); }}>
+      {sound && ready && media && line && <Waveform clip={clip} width={width} line={line} />}
+      {sound && <SoundHandles clip={clip} zoom={zoom} selected={selected} locked={track.locked} />}
       {picture && <span className="clip-picture" style={{ backgroundImage: picture }} />}
-      <span className="clip-name">
+      <span className="clip-name" style={hidden ? { paddingLeft: hidden + 8 } : undefined}>
         {track.locked && <Lock size={12} aria-hidden />}{clip.link && <Link2 size={12} aria-hidden />}{muted && <VolumeX size={12} aria-hidden />}
-        {media?.name ?? "Missing file"}
+        {label ?? [...extras, media?.name ?? "Missing file"].join(" · ")}
       </span>
       {!track.locked && <><span className="edge start" data-edge="start" /><span className="edge end" data-edge="end" /></>}
     </button>
   );
 }
 
-const peaks = new Map<string, Promise<Uint8Array | null>>();
-function loadPeaks(folder: string, mediaId: string) {
-  const address = api.preview(folder, mediaId, "peaks.bin");
-  let found = peaks.get(address);
-  if (!found) {
-    found = fetch(address).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null)).catch(() => null);
-    found.then((p) => { if (!p) peaks.delete(address); });
-    peaks.set(address, found);
-  }
-  return found;
+/** The shape of the sound as you will hear it, with its volume changes: one bar for each loudest moment. */
+function Waveform({ clip, width, line }: { clip: Clip; width: number; line: Shape }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const bars = Math.min(4000, Math.max(1, Math.round(width)));
+  const loud = peaksNow(clip.mediaId);
+  const raise = clip.even ? 10 ** ((clip.even.target - clip.even.measured) / 20) : 1;
+  useEffect(() => {
+    const context = ref.current?.getContext("2d");
+    if (!context || !loud) return;
+    const { height } = context.canvas;
+    context.clearRect(0, 0, bars, height);
+    context.fillStyle = "#ffffff";
+    for (let x = 0; x < bars; x++) {
+      const first = Math.floor((x * clip.length) / bars);
+      const last = Math.max(first + 1, Math.floor(((x + 1) * clip.length) / bars));
+      let top = 0;
+      for (let n = first; n < last; n++) top = Math.max(top, (loud[sourceFrame(clip.in + n, clip.speed)] ?? 0) * line.curve[n + clip.start - line.first]);
+      const h = Math.max(1, Math.min(1, (top / 255) * raise) * height);
+      context.fillRect(x, (height - h) / 2, 1, h);
+    }
+  }, [loud, line, clip.in, clip.length, clip.speed, raise, bars]);
+  return <canvas ref={ref} className="waveform" width={bars} height={28} aria-hidden />;
 }
 
-/** The shape of the sound: one bar for each loudest moment. */
-function Waveform({ folder, clip, width }: { folder: string; clip: Clip; width: number }) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const points = Math.min(4000, Math.max(1, Math.round(width)));
-  useEffect(() => {
-    let stale = false;
-    void loadPeaks(folder, clip.mediaId).then((loud) => {
-      const context = ref.current?.getContext("2d");
-      if (stale || !context || !loud) return;
-      const { height } = context.canvas;
-      context.clearRect(0, 0, points, height);
-      context.fillStyle = "#ffffff";
-      for (let x = 0; x < points; x++) {
-        const first = clip.in + Math.floor((x * clip.length) / points);
-        const last = Math.max(first + 1, clip.in + Math.floor(((x + 1) * clip.length) / points));
-        let top = 0;
-        for (let n = first; n < last; n++) top = Math.max(top, loud[n] ?? 0);
-        const h = Math.max(1, (top / 255) * height);
-        context.fillRect(x, (height - h) / 2, 1, h);
-      }
-    });
-    return () => { stale = true; };
-  }, [folder, clip.mediaId, clip.in, clip.length, points]);
-  return <canvas ref={ref} className="waveform" width={points} height={28} aria-hidden />;
+/** Where a volume of 0 to 2 sits on a clip, in percent from its top. */
+const height = (volume: number) => 88 - volume * VOLUME_SCALE;
+
+/** The volume line, its points, and the two fade corners. The same things can be set in Clip settings, for the keyboard. */
+function SoundHandles({ clip, zoom, selected, locked }: { clip: Clip; zoom: number; selected: boolean; locked: boolean }) {
+  const end = clip.in + clip.length;
+  const seen = clip.points.filter((p) => p.at >= clip.in && p.at <= end);
+  const line = [{ at: clip.in, volume: levelAt(clip.points, clip.in) }, ...seen, { at: end, volume: levelAt(clip.points, end) }];
+  const wide = clip.length * zoom;
+  return (
+    <>
+      <svg className="lines" viewBox={`0 0 ${clip.length} 100`} preserveAspectRatio="none" aria-hidden>
+        {clip.fadeIn > 0 && <polygon points={`0,0 ${clip.fadeIn},0 0,100`} />}
+        {clip.fadeOut > 0 && <polygon points={`${clip.length},0 ${clip.length - clip.fadeOut},0 ${clip.length},100`} />}
+        {(selected || clip.points.length > 0) && <polyline points={line.map((p) => `${p.at - clip.in},${height(p.volume)}`).join(" ")} vectorEffect="non-scaling-stroke" />}
+      </svg>
+      {!locked && seen.map((p) => <span key={p.at} className="point" data-point={p.at} title={`Volume ${Math.round(p.volume * 100)}%. Drag to change it. Right-click to delete it.`} style={{ left: (p.at - clip.in) * zoom, top: `${height(p.volume)}%` }} />)}
+      {!locked && wide > 60 && (
+        <>
+          <span className="fade" data-fade="in" title="Fade in: drag to the right" style={{ left: Math.max(12, Math.min(wide - 34, clip.fadeIn * zoom)) }} />
+          <span className="fade" data-fade="out" title="Fade out: drag to the left" style={{ right: Math.max(12, Math.min(wide - 34, clip.fadeOut * zoom)) }} />
+        </>
+      )}
+    </>
+  );
 }

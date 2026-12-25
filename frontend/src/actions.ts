@@ -1,21 +1,23 @@
 import {
-  ArrowDown, ArrowLeft, ArrowLeftFromLine, ArrowLeftToLine, ArrowRight, ArrowRightFromLine, ArrowRightToLine, ArrowUp, BookOpen, Check,
-  ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ClipboardPaste, Copy, CopyPlus, Download, EyeOff, FilePlus2, FoldHorizontal,
-  FolderOpen, Frame, Gauge, Headphones, History, ImagePlus, Keyboard, ListPlus, Lock, Magnet, MapPin, Maximize2, MousePointerClick, Move,
+  ArrowDown, ArrowLeft, ArrowLeftFromLine, ArrowLeftToLine, ArrowRight, ArrowRightFromLine, ArrowRightToLine, ArrowUp, AudioLines, AudioWaveform, Blend, BookOpen,
+  Check, ChevronLeft, ChevronRight, ChevronsDown, CirclePlus, ChevronsLeft, ChevronsRight, ClipboardPaste, Copy, CopyPlus, Download, EyeOff, FilePlus2, FoldHorizontal,
+  FolderOpen, Frame, Gauge, Headphones, History, ImagePlus, Keyboard, ListPlus, Lock, Magnet, MapPin, Maximize2, Mic, MousePointerClick, Move,
   Pause, Pencil, Play, Redo2, Rewind, Save, Scissors, ScissorsLineDashed, Search, Settings as SettingsIcon, SkipBack, SkipForward,
-  SlidersHorizontal, Trash2, Undo2, UnfoldHorizontal, Unlink, Volume2, VolumeX, X, ZoomIn, ZoomOut, type LucideIcon,
+  SlidersHorizontal, Trash2, Undo2, UnfoldHorizontal, Unlink, Volume1, Volume2, VolumeX, X, ZoomIn, ZoomOut, type LucideIcon,
 } from "lucide-react";
 import { api, type Settings } from "./api";
-import { cancel, dismiss, exportJob, importFiles, startExport } from "./jobs";
+import { cancel, dismiss, evenOut, exportJob, importFiles, levelJob, startExport } from "./jobs";
+import { levelAt } from "./mix";
 import { player } from "./player/player";
 import { cleanName, clipEnd, findMedia, FPS, isSound, MAX_NAME, timeText, totalFrames, type Fit, type Project } from "./project";
+import { changeRecorder, closeRecorder, openRecorder, recorder, startRecording, stopRecording, useTake } from "./recorder";
 import {
   closeProject, createProject, edit, getState, lastSession, nameIsTaken, openProject, redo, save, saveAsNew, say, set, settleConflict,
   undo, type State,
 } from "./store";
 import {
-  addMarker, addMedia, changeClips, changeTrack, closeGap, copyClips, cuts, deleteAndClose, deleteClips, duplicateClips, findClip, moveClips,
-  pasteClips, Refusal, splitClips, trimClip, withLinks, type Changed, type Clipboard,
+  addMarker, addMedia, changeClips, changeCrossfade, changeFade, changeSpeed, changeTrack, closeGap, copyClips, cuts, deleteAndClose, deleteClips,
+  duplicateClips, findClip, moveClips, pasteClips, putPoint, Refusal, removePoints, splitClips, trimClip, withLinks, type Changed, type Clipboard,
 } from "./timeline";
 
 /**
@@ -295,6 +297,62 @@ export const ACTIONS = define({
       edit((p) => changeClips(p, ids, { volume }), { merge: `volume ${ids}` });
     },
   },
+  "clip.speed": {
+    label: "Speed", tip: "Make the selected clips faster or slower, from 0.25x to 4x. Voices keep their natural pitch.", icon: Gauge, blocked: needsSelection,
+    run: ({ speed, ids = getState().selection }: { speed: number; ids?: string[] }) => apply((p) => changeSpeed(p, ids, speed)),
+  },
+  "clip.normalSpeed": {
+    label: "Normal speed", tip: "Put the speed back to 1x.", icon: Gauge, blocked: needsSelection,
+    run: () => apply((p) => changeSpeed(p, getState().selection, 1)),
+  },
+  "clip.fade": {
+    label: "Fade", tip: "Let a sound start or end softly.", icon: AudioLines, blocked: needsProject,
+    run: ({ edge, frames, ids = soundsOf(getState()) }: { edge: "in" | "out"; frames: number; ids?: string[] }) =>
+      edit((p) => changeFade(p, ids, edge, frames), { merge: `fade ${edge} ${ids}` }),
+  },
+  "clip.crossfade": {
+    label: "Crossfade", tip: "Blend the end of one sound into the start of the next one.", icon: Blend, blocked: needsProject,
+    run: ({ id, frames }: { id: string; frames: number }) =>
+      apply((p) => changeCrossfade(p, id, frames), frames ? `Crossfade ${(frames / FPS).toFixed(1)} s.` : "Crossfade removed.", false),
+  },
+  "clip.even": {
+    label: "Even voice level", icon: AudioWaveform,
+    tip: "Bring the selected sounds to the same comfortable loudness (-16 LUFS). Your original files do not change. Press again to turn it off.",
+    blocked: (s) => (levelJob(s.jobs) ? "Another measurement is still running." : needsProject(s)),
+    run: ({ ids = soundsOf(getState()) }: { ids?: string[] } = {}) => {
+      const project = getState().project!;
+      if (!ids.length) throw new Refusal("Click a sound clip first.");
+      if (!isEvened(project, ids)) { changeClips(project, ids, {}); return evenOut(ids); }
+      edit((p) => changeClips(p, ids, { even: null }));
+      say("Back to the recording's own level.");
+    },
+  },
+  "point.add": {
+    label: "Add point", tip: "Add a volume point at the playhead. Between points, the volume glides from one to the next.", icon: CirclePlus,
+    blocked: (s) => needsSelection(s) ?? (soundsOf(s).length === 1 ? null : "Select one sound clip first."),
+    run: ({ id = soundsOf(getState())[0], at }: { id?: string; at?: number } = {}) => {
+      const { clip } = findClip(getState().project!, id)!;
+      const where = at ?? player.frame - clip.start + clip.in;
+      if (where < clip.in || where > clip.in + clip.length) throw new Refusal("Move the playhead over the selected clip first.");
+      if (clip.points.some((p) => p.at === where)) throw new Refusal("There is already a volume point here.");
+      const volume = levelAt(clip.points, where);
+      edit((p) => putPoint(p, id, where, volume));
+      say(`Volume point added at ${timeText(clip.start + where - clip.in, true)}. Drag it up or down, or use its slider on the right.`);
+    },
+  },
+  "point.move": {
+    label: "Move point", tip: "Change a volume point's place or volume.", icon: Move, blocked: needsProject,
+    run: ({ id, from, at = from, volume }: { id: string; from: number; at?: number; volume: number }) =>
+      edit((p) => putPoint(p, id, at, volume, from), { merge: `point ${id} ${from}` }),
+  },
+  "point.delete": {
+    label: "Delete point", tip: "Remove this volume point.", icon: Trash2, blocked: needsProject,
+    run: ({ id, at }: { id: string; at: number }) => { edit((p) => removePoints(p, id, at)); say("Volume point deleted."); },
+  },
+  "point.clear": {
+    label: "Delete all points", tip: "Remove every volume point of this clip.", icon: Trash2, blocked: needsProject,
+    run: ({ id }: { id: string }) => { edit((p) => removePoints(p, id)); say("All volume points of this clip are deleted."); },
+  },
   "clip.toggleSound": {
     label: "Mute sound", labelNow: (s) => (soundIsOff(s) ? "Unmute sound" : "Mute sound"), tip: "Turn the sound of the selected clips off or on.", icon: VolumeX, blocked: (s) => needsSelection(s) ?? (soundsOf(s).length ? null : "This clip has no sound linked to it."),
     run: () => {
@@ -330,6 +388,43 @@ export const ACTIONS = define({
     label: "Track volume", tip: "How loud this whole track is.", icon: Volume2, blocked: needsProject,
     run: ({ id, volume }: { id: string; volume: number }) => edit((p) => changeTrack(p, id, { volume }), { merge: `track volume ${id}` }),
   },
+
+  "track.duck": {
+    label: "Lower under voice", tip: "When someone speaks on a Voice track, this track becomes quieter by itself, and comes back afterwards.", icon: ChevronsDown, blocked: needsProject,
+    run: ({ id }: { id: string }) => {
+      const track = getState().project!.tracks.find((t) => t.id === id)!;
+      edit((p) => changeTrack(p, id, { duck: !track.duck }));
+      say(track.duck ? `${track.name} no longer gets quieter under voices.` : `${track.name} now gets quieter while a Voice track is heard.`);
+    },
+  },
+  "track.duckAmount": {
+    label: "How much lower", tip: "How much quieter this track gets under a voice.", icon: ChevronsDown, blocked: needsProject,
+    run: ({ id, amount }: { id: string; amount: number }) => edit((p) => changeTrack(p, id, { duckAmount: amount }), { merge: `duck ${id}` }),
+  },
+  "sound.turnDown": {
+    label: "Turn down", tip: "Lower all sound tracks by the same amount, just enough to be safe. The balance between them stays.", icon: Volume1, blocked: needsClips,
+    run: ({ loudest = player.loudest, job }: { loudest?: number; job?: string } = {}) => {
+      if (loudest <= 0.9) throw new Refusal("The sound is not too loud.");
+      edit((p) => p.tracks.filter(isSound).reduce((next, t) => changeTrack(next, t.id, { volume: Math.floor((t.volume * 89) / loudest) / 100 }), p));
+      player.loudest = 0;
+      if (job) void dismiss(job);
+      say("All sound tracks are a little quieter now. Play again to check.");
+    },
+  },
+
+  // ---- Recording your voice ----
+  "voice.record": {
+    label: "Record voice", tip: "Record your voice with a microphone. The recording goes on a Voice track at the playhead.", icon: Mic, shortcuts: ["R"], area: "editing", blocked: needsProject,
+    run: () => {
+      const { phase } = recorder();
+      return phase === "off" || phase === "problem" ? openRecorder() : phase === "ready" ? startRecording() : phase === "recording" ? stopRecording() : undefined;
+    },
+  },
+  "voice.use": { label: "Use this recording", tip: "Save it in your project and put it on a Voice track.", icon: Check, run: useTake },
+  "voice.again": { label: "Record again", tip: "Throw this recording away and make a new one.", icon: Mic, run: () => openRecorder() },
+  "voice.close": { label: "Close", tip: "Turn the microphone off. A recording that you did not use is thrown away.", icon: X, run: closeRecorder },
+  "voice.microphone": { label: "Microphone", tip: "Choose which microphone to use.", icon: Mic, run: ({ id }: { id: string }) => openRecorder(id) },
+  "voice.options": { label: "Recording options", tip: "Change how the recording is made.", icon: SettingsIcon, run: changeRecorder },
 
   // ---- Timeline ----
   "timeline.snapping": {
@@ -396,11 +491,11 @@ export const ACTIONS = define({
 let clipboard: Clipboard = [];
 
 /** Runs an editing rule as one undoable step. */
-function apply(rule: (project: Project) => Changed, done?: string) {
+function apply(rule: (project: Project) => Changed, done?: string, choose = true) {
   const { project } = getState();
   if (!project) return;
   const changed = rule(project);
-  edit(() => changed.project, { select: changed.select });
+  edit(() => changed.project, choose ? { select: changed.select } : {});
   const note = changed.note ?? done;
   if (note) say(note);
 }
@@ -453,6 +548,9 @@ function showClip(id: string) {
 /** The sound clips that the selection controls: selected sounds, and the sound linked to a selected video. */
 export const soundsOf = ({ project, selection }: State) =>
   project ? withLinks(project, selection).filter((id) => { const f = findClip(project, id); return f && isSound(f.track); }) : [];
+
+/** True if all these sounds are at an even level already. */
+export const isEvened = (project: Project, ids: string[]) => ids.length > 0 && ids.every((id) => findClip(project, id)?.clip.even);
 
 /** True if all sounds of the selection are muted. */
 export const soundIsOff = (s: State) => { const ids = soundsOf(s); return ids.length > 0 && ids.every((id) => findClip(s.project!, id)!.clip.muted); };

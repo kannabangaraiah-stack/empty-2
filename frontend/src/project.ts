@@ -14,12 +14,28 @@ export interface Media {
 
 export type Fit = "fit" | "fill" | "blur";
 
+/** `at` counts like the clip's `in`, from the start of the file. So trimming a clip moves no points. */
+export interface VolumePoint { at: number; volume: number }
+
+/** What FFmpeg measured in the whole file, and the loudness to bring it to. */
+export interface Evened {
+  target: number; peak: number; range: number;
+  measured: number; measuredPeak: number; measuredRange: number; measuredThreshold: number; offset: number;
+}
+
 export interface Clip {
   id: string; mediaId: string;
   start: number; length: number;
   /** Where in the file the clip begins. */
   in: number;
   volume: number; muted: boolean; fit: Fit;
+  /** 0.25 to 4. The clip's length, `in`, points and fades count frames as they are heard, so after the speed change. */
+  speed: number;
+  fadeIn: number; fadeOut: number;
+  /** Frames of crossfade wanted with the clip just before this one, if they touch. */
+  crossfade: number;
+  points: VolumePoint[];
+  even: Evened | null;
   /** A video and its own sound share a link, and move together. */
   link: string | null;
 }
@@ -29,6 +45,8 @@ export type TrackKind = "captions" | "video" | "voice" | "audio";
 export interface Track {
   id: string; kind: TrackKind; name: string; clips: Clip[];
   muted: boolean; solo: boolean; hidden: boolean; locked: boolean; volume: number;
+  /** For Audio tracks: go down by this much (0 to 1) while a Voice track is heard. */
+  duck: boolean; duckAmount: number;
 }
 
 export interface Marker { id: string; frame: number; note: string }

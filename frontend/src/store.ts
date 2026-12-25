@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api, ApiError, type Job, type MediaState, type OpenedProject, type Settings } from "./api";
 import { drafts, markWindowOpen, type Draft } from "./drafts";
 import type { Project } from "./project";
+import { settle } from "./timeline";
 import type { ActionName } from "./actions";
 
 export type SaveState = "none" | "saved" | "unsaved" | "saving" | "failed" | "conflict" | "missing";
@@ -101,7 +102,7 @@ export function edit(update: (project: Project) => Project, { select, marker, me
   keepRedo?: boolean;
 } = {}) {
   if (!state.project) return;
-  const project = update(state.project);
+  const project = settle(update(state.project));
   if (project === state.project) {
     if (select) set({ selection: select, track: null, gap: null, marker: null });
     return;

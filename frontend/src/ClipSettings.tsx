@@ -1,10 +1,13 @@
 import { CircleAlert, CircleCheck, LoaderCircle, SlidersHorizontal, Volume2, VolumeX } from "lucide-react";
-import { useEffect, useRef } from "react";
-import { run, soundIsOff, soundsOf, type ActionName } from "./actions";
-import { exportJob } from "./jobs";
-import { clipEnd, findMedia, isSound, timeText, type Fit } from "./project";
+import { useEffect, useRef, useState } from "react";
+import { isEvened, run, soundIsOff, soundsOf, type ActionName } from "./actions";
+import { exportJob, levelJob } from "./jobs";
+import { join, percent } from "./mix";
+import { voicesNow } from "./player/peaks";
+import { clipEnd, findMedia, FPS, isSound, timeText, type Clip, type Fit, type Project } from "./project";
+import { RecorderPanel } from "./RecorderPanel";
 import { useEditor } from "./store";
-import { findClip } from "./timeline";
+import { findClip, longestCrossfade, neighbours, speedText } from "./timeline";
 import { ToolButton } from "./ToolButton";
 
 export function ClipSettings() {
@@ -25,6 +28,8 @@ export function ClipSettings() {
   useEffect(() => { panel.current!.scrollTop = 0; }, [selection, track, marker]);
   return (
     <aside className="panel settings" aria-labelledby="settings-title" ref={panel}>
+      <RecorderPanel />
+      <LevelCard />
       <ExportCard />
       <h2 id="settings-title">{title}</h2>
       {content}
@@ -73,9 +78,16 @@ function Clips() {
       {sounds.length > 0 ? (
         <>
           <Volume name="clip.volume" value={sounds[0].volume} label="Volume" />
-          <ToolButton name="clip.toggleSound" icon={muted ? Volume2 : VolumeX} label={`${muted ? "Unmute" : "Mute"}${pictures.length ? " its sound" : ""}`} />
+          <div className="buttons">
+            <ToolButton name="clip.toggleSound" icon={muted ? Volume2 : VolumeX} label={`${muted ? "Unmute" : "Mute"}${pictures.length ? " its sound" : ""}`} />
+            <ToolButton name="clip.even" pressed={isEvened(project, sounds.map((c) => c.id))} />
+          </div>
+          {sounds[0].even && <p className="hint">Even level is on: {sounds[0].even.measured.toFixed(0)} is now {sounds[0].even.target.toFixed(0)} LUFS (a measure of loudness).</p>}
         </>
       ) : <p className="hint">{media?.kind === "image" ? "A photo has no sound." : "No sound is linked to this clip."}</p>}
+      {media?.kind !== "image" && <Speed key={lead.clip.speed} value={lead.clip.speed} />}
+      {sounds.length > 0 && <Fades clips={sounds} project={project} />}
+      {sounds.length === 1 && <Points clip={sounds[0]} />}
       {found.some((f) => f.clip.link) && <ToolButton name="clip.unlink" />}
       {pictures.length > 0 && (
         <fieldset>
@@ -96,15 +108,152 @@ function Clips() {
   );
 }
 
+/** The new speed is used when you let go of the slider, because clips move and the sound has to be made again. */
+function Speed({ value }: { value: number }) {
+  const [now, setNow] = useState(percent(value));
+  const slider = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const el = slider.current!;
+    const done = () => void Promise.resolve(run("clip.speed", { speed: Number(el.value) / 100 })).then(() => { if (el.isConnected) setNow(percent(value)); });
+    el.addEventListener("change", done); // The browser's own event: once, on letting go. React's onChange is sent all the time.
+    return () => el.removeEventListener("change", done);
+  }, [value]);
+  const speed = speedText(now / 100);
+  return (
+    <div className="field">
+      <label className="field">
+        <span>Speed: {speed}</span>
+        <input ref={slider} type="range" min={25} max={400} step={5} value={now} aria-valuetext={`${speed}`} onChange={(e) => setNow(Number(e.target.value))} />
+      </label>
+      {(now < 50 || now > 200) && <p className="hint">At this speed voices can sound {now < 50 ? "hollow or stretched" : "choppy"}. 0.5x to 2x sounds best.</p>}
+      {value !== 1 && <ToolButton name="clip.normalSpeed" />}
+    </div>
+  );
+}
+
+const seconds = (frames: number) => `${(frames / FPS).toFixed(1)} s`;
+
+function Length({ label, value, most, change }: { label: string; value: number; most: number; change: (frames: number) => void }) {
+  return (
+    <label className="field">
+      <span>{label}: {seconds(value)}</span>
+      <input type="range" min={0} max={Math.max(most, value)} step={1} value={value} aria-valuetext={`${(value / FPS).toFixed(1)} seconds`}
+        disabled={most < 1 && !value} onChange={(e) => change(Number(e.target.value))} />
+    </label>
+  );
+}
+
+function Fades({ clips, project }: { clips: Clip[]; project: Project }) {
+  const [clip] = clips, media = new Map(project.media.map((m) => [m.id, m]));
+  const pairs = clips.length === 1 ? neighbours(project, clip.id) : [];
+  const blended = (side: "left" | "right") => pairs.some((p) => p[side].id === clip.id && join(p.left, p.right, media).before + join(p.left, p.right, media).after > 0);
+  const most = Math.min(5 * FPS, ...clips.map((c) => c.length));
+  return (
+    <fieldset>
+      <legend>Fades</legend>
+      {blended("right") ? <p className="hint">The start is blended with the clip before.</p>
+        : <Length label="Fade in" value={clip.fadeIn} most={most - clip.fadeOut} change={(frames) => void run("clip.fade", { edge: "in", frames })} />}
+      {blended("left") ? <p className="hint">The end is blended with the clip after.</p>
+        : <Length label="Fade out" value={clip.fadeOut} most={most - clip.fadeIn} change={(frames) => void run("clip.fade", { edge: "out", frames })} />}
+      {pairs.map(({ left, right }) => <Crossfade key={`${right.id} ${right.crossfade}`} project={project} left={left} right={right} name={right.id === clip.id ? "Crossfade with the clip before" : "Crossfade with the clip after"} />)}
+    </fieldset>
+  );
+}
+
+/** Like the speed, this is used when you let go, because the second clip may have to start earlier. */
+function Crossfade({ project, left, right, name }: { project: Project; left: Clip; right: Clip; name: string }) {
+  const [now, setNow] = useState(right.crossfade);
+  const slider = useRef<HTMLInputElement>(null);
+  const most = longestCrossfade(project, left, right);
+  useEffect(() => {
+    const el = slider.current!;
+    const done = () => { void run("clip.crossfade", { id: right.id, frames: Number(el.value) }); };
+    el.addEventListener("change", done);
+    return () => el.removeEventListener("change", done);
+  }, [right.id]);
+  return (
+    <>
+      <label className="field">
+        <span>{name}: {seconds(now)}</span>
+        <input ref={slider} type="range" min={0} max={Math.max(2, most, now)} step={1} value={now} disabled={most < 2} aria-valuetext={`${(now / FPS).toFixed(1)} seconds`} onChange={(e) => setNow(Number(e.target.value))} />
+      </label>
+      {most < 2 && <p className="hint">There is no spare sound around this cut to blend. Trim the end of the first clip or the start of the second one a little.</p>}
+    </>
+  );
+}
+
+function Points({ clip }: { clip: Clip }) {
+  const { id, points } = clip;
+  const seen = points.filter((p) => p.at >= clip.in && p.at <= clip.in + clip.length);
+  return (
+    <fieldset>
+      <legend>Volume points</legend>
+      <p className="hint">Make parts of this clip louder or quieter. You can also double-click the clip to add a point, then drag it.</p>
+      {seen.map((p, n) => {
+        const volume = Math.round(p.volume * 100), time = timeText(clip.start + p.at - clip.in, true);
+        return (
+          <div className="point-row" key={n}>
+            <label className="field">
+              <span>{time}: {volume}%</span>
+              <input type="range" min={0} max={200} step={5} value={volume} aria-label={`Volume at ${time}`} aria-valuetext={`${volume} percent`}
+                onChange={(e) => void run("point.move", { id, from: p.at, volume: Number(e.target.value) / 100 })} />
+            </label>
+            <ToolButton name="point.delete" input={{ id, at: p.at }} label="Delete" aria={`Delete point at ${time}`} />
+          </div>
+        );
+      })}
+      <div className="buttons">
+        <ToolButton name="point.add" />
+        {points.length > 1 && <ToolButton name="point.clear" input={{ id }} />}
+      </div>
+    </fieldset>
+  );
+}
+
+function LevelCard() {
+  const job = levelJob(useEditor().jobs);
+  if (!job) return null;
+  return (
+    <section className="card" aria-label="Even voice level">
+      <p role="status"><LoaderCircle size={16} aria-hidden /> Measuring how loud {job.name} is</p>
+      <progress value={job.progress} aria-label="Measuring progress" />
+      <p className="hint">{Math.round(job.progress * 100)}%. Your original files are only read, never changed.</p>
+      <div className="buttons"><ToolButton name="job.cancel" input={{ id: job.id }} aria="Cancel measuring" /></div>
+    </section>
+  );
+}
+
 function TrackPanel({ id }: { id: string }) {
-  const track = useEditor().project?.tracks.find((t) => t.id === id);
-  if (!track) return null;
+  const { project } = useEditor();
+  const track = project?.tracks.find((t) => t.id === id);
+  if (!project || !track) return null;
   const input = { id };
   return (
     <div className="fields">
       <p className="media-name">{track.name}</p>
       {track.kind === "video" && <p className="hint">Video 3 is in front of Video 2, and Video 2 is in front of Video 1.</p>}
       {isSound(track) && <Volume name="track.volume" input={input} value={track.volume} label="Track volume" />}
+      {track.kind === "voice" && track.clips.length > 0 && (
+        <ToolButton name="clip.even" input={{ ids: track.clips.map((c) => c.id) }} pressed={isEvened(project, track.clips.map((c) => c.id))} />
+      )}
+      {track.kind === "audio" && (
+        <fieldset>
+          <legend>Music under a voice</legend>
+          <ToolButton name="track.duck" input={input} pressed={track.duck} />
+          {track.duck ? (
+            <>
+              <label className="field">
+                <span>How much lower: {Math.round(track.duckAmount * 100)}%</span>
+                <input type="range" min={10} max={100} step={5} value={Math.round(track.duckAmount * 100)} aria-valuetext={`${Math.round(track.duckAmount * 100)} percent lower`}
+                  onChange={(e) => void run("track.duckAmount", { id, amount: Number(e.target.value) / 100 })} />
+              </label>
+              <p className="hint">{voicesNow(project).length
+                ? "Striped parts on the timeline show where a voice makes this track quieter."
+                : "No speech was found on a Voice track yet. If someone speaks in a video, choose Unlink and drag its sound to a Voice track."}</p>
+            </>
+          ) : <p className="hint">This track gets quieter by itself while someone speaks on a Voice track.</p>}
+        </fieldset>
+      )}
       <div className="buttons">
         {isSound(track) && <ToolButton name="track.mute" input={input} pressed={track.muted} />}
         {isSound(track) && <ToolButton name="track.solo" input={input} pressed={track.solo} />}
@@ -142,7 +291,7 @@ function ExportCard() {
   const input = { id: job.id };
   const percent = Math.floor(job.progress * 100);
   return (
-    <section className="export" aria-label="Export">
+    <section className="card" aria-label="Export">
       {(job.state === "waiting" || job.state === "working") && (
         <>
           <p><LoaderCircle size={16} aria-hidden /> Exporting, {percent}%</p>
@@ -156,6 +305,13 @@ function ExportCard() {
           <p><CircleCheck size={16} aria-hidden /> Export finished</p>
           <p className="file">{job.result.name}</p>
           <p className="hint">{megabytes(job.result.bytes)}, in {job.result.file?.replace(/[\\/][^\\/]*$/, "")}</p>
+          {job.result.tooLoudAt != null && (
+            <>
+              <p className="problem"><CircleAlert size={16} aria-hidden /> The sound was too loud</p>
+              <p>From {timeText(job.result.tooLoudAt)} it was louder than a video file can hold, so it may crackle. Turn it down, then export again.</p>
+              <ToolButton name="sound.turnDown" input={{ loudest: job.result.loudest, job: job.id }} />
+            </>
+          )}
           <div className="buttons">
             <ToolButton name="export.show" input={input} primary />
             <ToolButton name="job.dismiss" input={input} aria="Close export message" />

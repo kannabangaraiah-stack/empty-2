@@ -7,6 +7,7 @@ import { Dialogs } from "./Dialogs";
 import { importDropped } from "./jobs";
 import { Library } from "./Library";
 import { Menu } from "./Menu";
+import { Meter } from "./Meter";
 import { player, usePlayhead, usePlaying } from "./player/player";
 import { findMedia, timeText, totalFrames } from "./project";
 import { getState, lastSession, set, useEditor, type State } from "./store";
@@ -68,6 +69,7 @@ function Preview() {
     <main className="panel preview" tabIndex={-1} aria-labelledby="preview-title">
       <div className="preview-tools">
         <h2 id="preview-title">Preview</h2>
+        <Meter />
         <ToolButton name="view.safeZone" pressed={safeZone} />
         <ToolButton name="view.quality" label={`Quality: ${quality === "full" ? "Full" : "Half"}`} />
       </div>

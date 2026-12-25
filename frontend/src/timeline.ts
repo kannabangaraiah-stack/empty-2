@@ -4,6 +4,7 @@
  *
  * Rules that always hold: clips on one track never overlap, no clip starts before 0, and no clip runs past its file.
  */
+import { join, levelAt, percent, spare, stretched } from "./mix";
 import { clipEnd, findMedia, FPS, isSound, newId, totalFrames, type Clip, type Media, type Project, type Track } from "./project";
 
 /** A change that cannot be made, with the reason in plain words. */
@@ -12,7 +13,8 @@ export class Refusal extends Error {}
 export interface Changed { project: Project; select: string[]; note?: string }
 
 export const IMAGE_FRAMES = 3 * FPS;
-export const NO_CONTROLS = { muted: false, solo: false, hidden: false, locked: false, volume: 1 };
+export const NO_CONTROLS = { muted: false, solo: false, hidden: false, locked: false, volume: 1, duck: false, duckAmount: 0.7 };
+const PLAIN_CLIP = { in: 0, volume: 1, muted: false, fit: "blur", link: null, speed: 1, fadeIn: 0, fadeOut: 0, crossfade: 0, points: [], even: null } as const;
 
 const sortKind = (t: Track) => (isSound(t) ? "sound" : t.kind);
 const byStart = (a: Clip, b: Clip) => a.start - b.start;
@@ -51,11 +53,11 @@ function refuseLocked(project: Project, ids: Iterable<string>) {
   if (locked) throw new Refusal(`${locked.name} is locked. Unlock it first.`);
 }
 
-/** How many frames of the file a clip on this track may use. Photos can be any length. */
-export function sourceLength(media: Media, track: Track): number {
+/** How many frames of the file a clip on this track may use, at its speed. Photos can be any length. */
+export function sourceLength(media: Media, track: Track, speed: number): number {
   if (media.kind === "image") return Infinity;
   // A video's own sound may run as long as its pictures, with silence at the end if the sound is a little shorter.
-  return isSound(track) ? Math.max(media.audioFrames, media.kind === "video" ? media.frames : 0) : media.frames;
+  return stretched(isSound(track) ? Math.max(media.audioFrames, media.kind === "video" ? media.frames : 0) : media.frames, speed);
 }
 
 // ---- Finding room ----
@@ -97,7 +99,7 @@ export function addMedia(project: Project, mediaId: string, trackId: string | nu
   if (!media) throw new Refusal("That file is not in this project.");
   const kinds = media.kind === "audio" ? ["audio", "voice"] : ["video"];
   const length = media.kind === "image" ? IMAGE_FRAMES : media.kind === "video" ? media.frames : media.audioFrames;
-  const clip: Clip = { id: newId(), mediaId, start: frame, length, in: 0, volume: 1, muted: false, fit: "blur", link: null };
+  const clip: Clip = { ...PLAIN_CLIP, points: [], id: newId(), mediaId, start: frame, length };
 
   let track: Track | undefined;
   if (trackId) {
@@ -153,6 +155,9 @@ export function moveClips(project: Project, ids: string[], frames: number, rows 
     return { clip, trackId: target.id };
   });
   if (!pieces.length) return { project, select: ids };
+  // One chosen clip may land on the track of another one that stays, such as a video's own sound.
+  if (pieces.some((a) => pieces.some((b) => a !== b && a.trackId === b.trackId && a.clip.start < clipEnd(b.clip) && b.clip.start < clipEnd(a.clip))))
+    throw new Refusal("Two of these clips would land on top of each other. Move them one at a time.");
   const shift = findRoom(project, pieces, frames);
   if (shift === Infinity) throw new Refusal("There is no room for that there.");
   if (!shift && pieces.every((p) => findClip(project, p.clip.id)!.track.id === p.trackId)) return { project, select: group };
@@ -178,7 +183,7 @@ export function trimClip(project: Project, id: string, edge: "start" | "end", fr
       most = Math.min(most, clip.length - 1);
     } else {
       least = Math.max(least, 1 - clip.length);
-      most = Math.min(most, (track.clips[index + 1]?.start ?? Infinity) - clipEnd(clip), sourceLength(media, track) - clip.in - clip.length);
+      most = Math.min(most, (track.clips[index + 1]?.start ?? Infinity) - clipEnd(clip), sourceLength(media, track, clip.speed) - clip.in - clip.length);
     }
   }
   const by = Math.max(least, Math.min(most, frames));
@@ -220,10 +225,10 @@ export function splitClips(project: Project, selected: string[], frame: number):
         const image = findMedia(project, clip.mediaId)!.kind === "image";
         const second: Clip = {
           ...clip, id: newId(), start: frame, length: clip.length - first, in: image ? 0 : clip.in + first,
-          link: clip.link && links.get(clip.link)!,
+          link: clip.link && links.get(clip.link)!, fadeIn: 0, crossfade: 0,
         };
         select.push(second.id);
-        return [{ ...clip, length: first }, second];
+        return [{ ...clip, length: first, fadeOut: 0 }, second].map(withOwnPoints);
       }),
     };
   });
@@ -288,7 +293,8 @@ export function followsRules(project: Project): boolean {
     let end = 0;
     return track.clips.every((clip) => {
       const media = findMedia(project, clip.mediaId);
-      const fine = !!media && clip.start >= end && clip.length >= 1 && clip.in >= 0 && clip.in + clip.length <= sourceLength(media, track);
+      const fine = !!media && clip.start >= end && clip.length >= 1 && clip.in >= 0 && clip.in + clip.length <= sourceLength(media, track, clip.speed)
+        && (media.kind !== "image" || clip.speed === 1);
       end = clipEnd(clip);
       return fine;
     });
@@ -309,7 +315,7 @@ function putCopies(project: Project, pieces: Clipboard, wantedStart: number, onl
   const links = new Map<string, string>();
   const copies = pieces.map(({ clip, trackId }): Piece => {
     if (clip.link && !links.has(clip.link)) links.set(clip.link, newId());
-    return { trackId, clip: { ...clip, id: newId(), link: clip.link && links.get(clip.link)! } };
+    return { trackId, clip: { ...clip, id: newId(), crossfade: 0, link: clip.link && links.get(clip.link)! } };
   });
   const from = Math.min(...copies.map((p) => p.clip.start));
   const shift = findRoom(project, copies, wantedStart - from, onlyLater);
@@ -325,11 +331,170 @@ export function duplicateClips(project: Project, ids: string[]): Changed {
 
 // ---- Settings of clips, tracks and markers ----
 
-export function changeClips(project: Project, ids: string[], change: Partial<Pick<Clip, "volume" | "muted" | "fit" | "link">>): Project {
+export function changeClips(project: Project, ids: string[], change: Partial<Pick<Clip, "volume" | "muted" | "fit" | "link" | "even">>): Project {
   const wanted = new Set(ids);
   refuseLocked(project, wanted);
   const same = (clip: Clip) => Object.entries(change).every(([key, value]) => clip[key as keyof Clip] === value);
   return mapClips(project, (clip) => (wanted.has(clip.id) && !same(clip) ? { ...clip, ...change } : clip));
+}
+
+// ---- Sound: speed, fades, crossfades and volume points ----
+
+/** After a split, each half keeps only its own points, with one at the cut so that the line stays exactly the same. */
+function withOwnPoints(clip: Clip): Clip {
+  const { points } = clip, from = clip.in, to = clip.in + clip.length;
+  if (points.every((p) => p.at >= from && p.at <= to)) return clip;
+  const own = points.filter((p) => p.at >= from && p.at <= to);
+  if (points[0].at < from && own[0]?.at !== from) own.unshift({ at: from, volume: levelAt(points, from) });
+  if (points.at(-1)!.at > to && own.at(-1)?.at !== to) own.push({ at: to, volume: levelAt(points, to) });
+  return { ...clip, points: own };
+}
+
+/** Changes the speed of clips. If they get longer, later clips move right to make room. */
+export function changeSpeed(project: Project, ids: string[], speed: number): Changed {
+  const group = withLinks(project, ids).filter((id) => findMedia(project, findClip(project, id)!.clip.mediaId)?.kind !== "image");
+  if (!group.length) throw new Refusal("A photo has no speed. Drag its edge to change how long it shows.");
+  refuseLocked(project, group);
+  const wanted = Math.max(0.25, Math.min(4, percent(speed) / 100));
+  const changed = new Map<string, Clip>();
+  // A video and its sound that were equally long stay equally long.
+  const shortest = new Map<string, number>();
+  for (const id of group) {
+    const { clip, track } = findClip(project, id)!;
+    const scale = (frames: number) => Math.round((frames * percent(clip.speed)) / percent(wanted));
+    const limit = sourceLength(findMedia(project, clip.mediaId)!, track, wanted);
+    const from = Math.min(scale(clip.in), limit - 1);
+    const length = Math.max(1, Math.min(scale(clip.length), limit - from));
+    const twin = `${clip.link ?? id} ${clip.in} ${clip.length}`;
+    shortest.set(twin, Math.min(length, shortest.get(twin) ?? Infinity));
+    const points = clip.points.map((p) => ({ ...p, at: scale(p.at) })).filter((p, n, all) => p.at !== all[n - 1]?.at);
+    changed.set(id, { ...clip, speed: wanted, in: from, points });
+  }
+  if (group.every((id) => findClip(project, id)!.clip.speed === wanted)) return { project, select: ids };
+  const next = mapClips(project, (clip) => {
+    const now = changed.get(clip.id);
+    return now ? { ...now, length: shortest.get(`${clip.link ?? clip.id} ${clip.in} ${clip.length}`)! } : clip;
+  });
+  const made = makeRoom(next);
+  return { project: made, select: ids, note: `Speed ${speedText(wanted)}.${made !== next ? " Later clips moved right to make room." : ""}` };
+}
+
+export const speedText = (speed: number) => `${Number(speed.toFixed(2))}x`;
+
+/** Pushes clips right until none overlap. Linked partners move along. */
+function makeRoom(project: Project): Project {
+  let next = project;
+  for (let tries = 0; tries < 2000; tries++) {
+    let push: { id: string; by: number } | null = null;
+    for (const track of next.tracks) for (let n = 1; n < track.clips.length && !push; n++) {
+      const by = clipEnd(track.clips[n - 1]) - track.clips[n].start;
+      if (by > 0) push = { id: track.clips[n].id, by };
+    }
+    if (!push) return next;
+    const { by } = push, along = new Set(withLinks(next, [push.id]));
+    refuseLocked(next, along);
+    next = mapClips(next, (clip) => (along.has(clip.id) ? { ...clip, start: clip.start + by } : clip));
+  }
+  throw new Refusal("There is no room for a longer clip here, because later clips are linked in a different order. Move them first.");
+}
+
+/** Fades of one clip together are never longer than the clip. */
+export function changeFade(project: Project, ids: string[], edge: "in" | "out", frames: number): Project {
+  const wanted = new Set(ids);
+  refuseLocked(project, wanted);
+  return mapClips(project, (clip, track) => {
+    if (!wanted.has(clip.id) || !isSound(track)) return clip;
+    const [mine, other] = edge === "in" ? (["fadeIn", "fadeOut"] as const) : (["fadeOut", "fadeIn"] as const);
+    const now = Math.max(0, Math.min(Math.round(frames), clip.length - clip[other]));
+    return now === clip[mine] ? clip : { ...clip, [mine]: now };
+  });
+}
+
+/** The sound clips that touch a clip: the pair before it and the pair after it. */
+export function neighbours(project: Project, id: string): { left: Clip; right: Clip }[] {
+  const found = findClip(project, id);
+  if (!found || !isSound(found.track)) return [];
+  const { clips } = found.track, n = clips.indexOf(found.clip);
+  return [[clips[n - 1], clips[n]], [clips[n], clips[n + 1]]]
+    .filter(([a, b]) => a && b && clipEnd(a) === b.start).map(([left, right]) => ({ left, right }));
+}
+
+/** How much the second clip would have to start earlier, because there is no spare sound around the cut. */
+const missing = (project: Project, left: Clip, right: Clip, frames: number) => {
+  const { head, tail } = spare(left, right, findMedia(project, left.mediaId));
+  return Math.max(0, frames - head - tail);
+};
+
+/** The longest crossfade two touching clips can have. */
+export function longestCrossfade(project: Project, left: Clip, right: Clip): number {
+  const { head, tail } = spare(left, right, findMedia(project, left.mediaId));
+  return Math.min(5 * FPS, right.link ? head + tail : Math.max(head + tail, Math.min(left.length, right.length - 1)));
+}
+
+/** Blends a clip with the one before it. Without spare sound to blend, the clip (and those that touch it) starts earlier. */
+export function changeCrossfade(project: Project, id: string, frames: number): Changed {
+  const pair = neighbours(project, id).find((p) => p.right.id === id);
+  if (!pair) throw new Refusal("A crossfade needs two sound clips that touch.");
+  const { left, right } = pair, { track } = findClip(project, id)!;
+  refuseLocked(project, [id]);
+  const most = longestCrossfade(project, left, right);
+  const wanted = Math.max(0, Math.min(Math.round(frames), most));
+  if (frames > 0 && most < 2) throw new Refusal("There is no spare sound around this cut to blend. Trim the end of the first clip or the start of the second one a little.");
+  const early = missing(project, left, right, wanted);
+  if (!early) return { project: mapClips(project, (c) => (c.id === id && c.crossfade !== wanted ? { ...c, crossfade: wanted } : c)), select: [id] };
+  const along = new Set<string>();
+  for (let n = track.clips.indexOf(right) + 1; n < track.clips.length && !track.clips[n].link && clipEnd(track.clips[n - 1]) === track.clips[n].start; n++)
+    along.add(track.clips[n].id);
+  return {
+    select: [id],
+    note: `Crossfade ${(wanted / FPS).toFixed(1)} s. The second clip now starts ${(early / FPS).toFixed(1)} s earlier, so that the sounds can overlap.`,
+    project: mapClips(project, (c) =>
+      c.id === id ? { ...c, crossfade: wanted, in: c.in + early, length: c.length - early }
+      : along.has(c.id) ? { ...c, start: c.start - early } : c),
+  };
+}
+
+const MOST_POINTS = 500;
+/** Adds a point to the volume line, or moves the one that is already there. `at` counts like the clip's `in`. */
+export function putPoint(project: Project, id: string, at: number, volume: number, from: number | null = null): Project {
+  refuseLocked(project, [id]);
+  return mapClips(project, (clip, track) => {
+    if (clip.id !== id) return clip;
+    if (!isSound(track)) throw new Refusal("Volume points go on sound clips.");
+    const others = clip.points.filter((p) => p.at !== from);
+    if (others.length >= MOST_POINTS) throw new Refusal("This clip has as many volume points as it can hold.");
+    // A moved point stays between its neighbours.
+    const before = from === null ? undefined : others.findLast((p) => p.at < from), after = from === null ? undefined : others.find((p) => p.at > from);
+    const place = Math.round(Math.max(clip.in, (before?.at ?? -1) + 1, Math.min(at, clip.in + clip.length, (after?.at ?? Infinity) - 1)));
+    const point = { at: place, volume: Math.round(Math.max(0, Math.min(2, volume)) * 100) / 100 };
+    const points = [...others.filter((p) => p.at !== place), point].sort((a, b) => a.at - b.at);
+    return JSON.stringify(points) === JSON.stringify(clip.points) ? clip : { ...clip, points };
+  });
+}
+
+/** Removes one point, or all of them. */
+export function removePoints(project: Project, id: string, at: number | null = null): Project {
+  refuseLocked(project, [id]);
+  return mapClips(project, (clip) => {
+    if (clip.id !== id) return clip;
+    const points = at === null ? [] : clip.points.filter((p) => p.at !== at);
+    return points.length === clip.points.length ? clip : { ...clip, points };
+  });
+}
+
+/**
+ * Tidies up after every edit: a crossfade ends when its two clips no longer touch, and fades fit inside their clip.
+ * Returns the same project if there was nothing to tidy.
+ */
+export function settle(project: Project): Project {
+  const media = new Map(project.media.map((m) => [m.id, m]));
+  return mapClips(project, (clip, track) => {
+    if (!clip.crossfade && clip.fadeIn + clip.fadeOut <= clip.length) return clip;
+    const left = track.clips[track.clips.indexOf(clip) - 1];
+    const crossfade = clip.crossfade && isSound(track) && join(left, clip, media).before + join(left, clip, media).after ? clip.crossfade : 0;
+    const fadeIn = Math.min(clip.fadeIn, clip.length), fadeOut = Math.min(clip.fadeOut, clip.length - fadeIn);
+    return crossfade === clip.crossfade && fadeIn === clip.fadeIn && fadeOut === clip.fadeOut ? clip : { ...clip, crossfade, fadeIn, fadeOut };
+  });
 }
 
 export function changeTrack(project: Project, id: string, change: Partial<Omit<Track, "id" | "kind" | "name" | "clips">>): Project {
