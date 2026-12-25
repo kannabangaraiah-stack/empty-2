@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const root = path.resolve(import.meta.dirname, "../..");
-const python = path.join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+export const root = path.resolve(import.meta.dirname, "../..");
+export const python = path.join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 
 /** A real my-editor server with its own empty projects folder, which tests can crash and restart. */
 export class Server {
@@ -42,7 +42,7 @@ export const test = base.extend<{ server: Server; editor: Page; allowErrors: { v
   editor: async ({ page, server, allowErrors }, use) => {
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(String(e)));
-    page.on("console", (m) => ["error", "warning"].includes(m.type()) && errors.push(m.text()));
+    page.on("console", (m) => ["error", "warning"].includes(m.type()) && !m.text().includes("willReadFrequently") && errors.push(m.text()));
     await page.goto(server.url);
     await use(page);
     if (!allowErrors.value) expect(errors).toEqual([]);

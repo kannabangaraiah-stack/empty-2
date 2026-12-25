@@ -44,6 +44,8 @@ export function set(change: Partial<State>) {
   state = { ...state, ...change };
   listeners.forEach((tell) => tell());
 }
+/** Tells other parts of the app, such as the player, that something changed. */
+export const onChange = (tell: () => void) => { listeners.add(tell); };
 export const useEditor = () =>
   useSyncExternalStore((tell) => (listeners.add(tell), () => listeners.delete(tell)), getState);
 

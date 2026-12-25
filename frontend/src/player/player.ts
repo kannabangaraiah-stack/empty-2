@@ -1,0 +1,221 @@
+import { useSyncExternalStore } from "react";
+import { clipEnd, findMedia, FPS, totalFrames, type Clip, type Media, type Project } from "../project";
+import { drawPicture, type Layer } from "./draw";
+import { VideoFrames } from "./frames";
+import { Sound } from "./sound";
+
+export type Direction = 1 | -1;
+
+/** What has to restart playback when it changes. Volumes are left out: those are applied while playing. */
+const layoutOf = (project: Project) =>
+  JSON.stringify([project.id, project.tracks.map((t) => t.clips.map((c) => [c.id, c.mediaId, c.start, c.length, c.in]))]);
+
+/**
+ * Plays the timeline. Sound is the master clock: the computer's sound hardware counts samples exactly, and every
+ * picture is chosen by asking "which frame is being heard right now?". So sound and picture cannot drift apart.
+ */
+class Player {
+  frame = 0;
+  playing: Direction | 0 = 0;
+  private project: Project | null = null;
+  private layout = "";
+  private canvas: HTMLCanvasElement | null = null;
+  private videos = new Map<string, VideoFrames>(); // One per clip, because two clips can show different parts of one file.
+  private images = new Map<string, Promise<ImageBitmap | null>>();
+  private readyImages = new Map<string, ImageBitmap>();
+  private sound: Sound | null = null;
+  private run = 0;
+  private drawing = 0;
+  private listeners = new Set<() => void>();
+  /** For tests: called with the frame number just after a complete picture is drawn. */
+  onDrawn: ((frame: number) => void) | null = null;
+
+  subscribe = (tell: () => void) => { this.listeners.add(tell); return () => { this.listeners.delete(tell); }; };
+  private tell() { this.listeners.forEach((l) => l()); }
+
+  private address = (mediaId: string) => `/api/projects/${encodeURIComponent(this.folder)}/preview/${mediaId}`;
+  private folder = "";
+
+  setCanvas(canvas: HTMLCanvasElement | null) { this.canvas = canvas; void this.show(); }
+
+  /** Called after every change to the project. */
+  setProject(project: Project | null, folder: string | null) {
+    const changedFile = project?.id !== this.project?.id || folder !== this.folder;
+    this.project = project;
+    this.folder = folder ?? "";
+    if (changedFile) {
+      this.pause();
+      this.videos.forEach((v) => v.close());
+      this.videos.clear();
+      this.images.clear();
+      this.readyImages.forEach((i) => i.close());
+      this.readyImages.clear();
+      this.frame = 0;
+      this.tell();
+    }
+    const layout = project ? layoutOf(project) : "";
+    const moved = layout !== this.layout;
+    this.layout = layout;
+    if (project) {
+      const kept = new Set(project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
+      for (const [id, video] of this.videos) if (!kept.has(id)) { video.close(); this.videos.delete(id); }
+      const end = totalFrames(project);
+      if (this.frame > end) this.seek(end);
+      if (this.playing === 1 && !moved) this.sound?.update(project);
+      else if (this.playing === 1) void this.play(1);
+    }
+    if (!this.playing) void this.show();
+  }
+
+  /** A preview copy was remade, so what was loaded from it is out of date. */
+  forget(mediaId: string) {
+    for (const track of this.project?.tracks ?? []) for (const clip of track.clips)
+      if (clip.mediaId === mediaId) { this.videos.get(clip.id)?.close(); this.videos.delete(clip.id); }
+    this.images.delete(mediaId);
+    void this.show();
+  }
+
+  seek(frame: number) {
+    const end = totalFrames(this.project);
+    this.frame = Math.max(0, Math.min(Math.round(frame), end));
+    this.tell();
+    if (this.playing) void this.play(this.playing);
+    else void this.show();
+  }
+
+  async play(direction: Direction = 1) {
+    const project = this.project;
+    if (!project) return;
+    const end = totalFrames(project);
+    if (!end) return;
+    this.sound?.stop();
+    const run = ++this.run;
+    if (direction === 1 && this.frame >= end) this.frame = 0;
+    if (direction === -1 && this.frame <= 0) { this.pause(); return; }
+    this.playing = direction;
+    this.tell();
+    const from = this.frame;
+    await this.load(from);
+    if (run !== this.run) return;
+
+    let position: () => number;
+    if (direction === 1) {
+      const sound = (this.sound ??= new Sound(this.address));
+      const zero = await sound.start(project, from);
+      if (run !== this.run) return;
+      // Sound takes a moment to travel from the browser to the speakers. Pictures wait for it.
+      position = () => from + (sound.context.currentTime - zero - (sound.context.outputLatency || 0)) * FPS;
+    } else {
+      const zero = performance.now(); // Backwards is silent.
+      position = () => from - ((performance.now() - zero) / 1000) * FPS;
+    }
+
+    const step = () => {
+      if (run !== this.run) return;
+      const now = Math.floor(position() + 0.001);
+      if (direction === 1 ? now >= end : now < 0) {
+        this.pause();
+        this.seek(direction === 1 ? end : 0);
+        return;
+      }
+      const frame = Math.max(direction === 1 ? from : 0, now);
+      this.loadAhead(frame, direction);
+      if (frame !== this.frame) { this.frame = frame; this.tell(); }
+      // If any layer is late, the last complete picture stays. Layers are never shown out of step with each other.
+      this.draw(frame);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  pause() {
+    this.run++;
+    const was = this.playing;
+    this.playing = 0;
+    this.sound?.stop();
+    if (was) { this.tell(); void this.show(); }
+  }
+
+  // ---- Pictures ----
+
+  /** Clips visible at a frame, back to front: Video 1 is at the back, Video 3 in front. */
+  private visible(frame: number): { clip: Clip; media: Media }[] {
+    const project = this.project;
+    if (!project) return [];
+    // At the very end of the video, keep showing the last picture instead of black.
+    const at = Math.min(frame, totalFrames(project) - 1);
+    return project.tracks
+      .filter((t) => t.kind === "video" && !t.hidden)
+      .flatMap((t) => t.clips.filter((c) => c.start <= at && at < clipEnd(c)))
+      .flatMap((clip) => { const media = findMedia(project, clip.mediaId); return media ? [{ clip, media }] : []; });
+  }
+
+  private video(clip: Clip): VideoFrames {
+    let video = this.videos.get(clip.id);
+    if (!video) this.videos.set(clip.id, (video = new VideoFrames(this.address(clip.mediaId))));
+    return video;
+  }
+
+  private image(mediaId: string): Promise<ImageBitmap | null> {
+    let image = this.images.get(mediaId);
+    if (!image) {
+      image = fetch(`${this.address(mediaId)}/image.webp`)
+        .then((reply) => (reply.ok ? reply.blob() : Promise.reject(new Error("missing"))))
+        .then((blob) => createImageBitmap(blob))
+        .then((bitmap) => { this.readyImages.set(mediaId, bitmap); return bitmap; })
+        .catch(() => { this.images.delete(mediaId); return null; });
+      this.images.set(mediaId, image);
+    }
+    return image;
+  }
+
+  private load(frame: number): Promise<unknown> {
+    const last = Math.min(frame, totalFrames(this.project) - 1);
+    return Promise.all(this.visible(frame).map(({ clip, media }) =>
+      media.kind === "image" ? this.image(media.id) : this.video(clip).load(clip.in + last - clip.start).catch(() => {})));
+  }
+
+  private loadAhead(frame: number, direction: Direction) {
+    for (const ahead of [5, 12, 20, 30]) {
+      const at = frame + direction * ahead;
+      if (at < 0 || at >= totalFrames(this.project)) continue;
+      for (const { clip, media } of this.visible(at)) {
+        if (media.kind === "image") void this.image(media.id);
+        else this.video(clip).now(clip.in + at - clip.start);
+      }
+    }
+  }
+
+  /** Draws the complete picture, or nothing if part of it is not ready. */
+  private draw(frame: number): boolean {
+    const context = this.canvas?.getContext("2d");
+    if (!context || !this.project) return false;
+    const at = Math.min(frame, totalFrames(this.project) - 1);
+    const layers: Layer[] = [];
+    for (const { clip, media } of this.visible(frame)) {
+      const picture = media.kind === "image" ? this.readyImages.get(media.id) : this.video(clip).now(clip.in + at - clip.start);
+      if (!picture) return false;
+      layers.push({ picture, width: media.width, height: media.height, fit: clip.fit });
+    }
+    drawPicture(context, this.project.canvas.width, this.project.canvas.height, layers);
+    this.onDrawn?.(frame);
+    return true;
+  }
+
+  /** Shows the current frame while paused. */
+  async show() {
+    const drawing = ++this.drawing;
+    for (let tries = 0; tries < 3; tries++) {
+      await this.load(this.frame);
+      if (drawing !== this.drawing || this.playing) return;
+      if (this.draw(this.frame)) return;
+    }
+  }
+
+  /** For tests: the mixed sound and its clock. */
+  get mixer() { return this.sound; }
+}
+
+export const player = new Player();
+export const usePlayhead = () => useSyncExternalStore(player.subscribe, () => player.frame);
+export const usePlaying = () => useSyncExternalStore(player.subscribe, () => player.playing);

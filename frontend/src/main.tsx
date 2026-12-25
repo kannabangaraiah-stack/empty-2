@@ -2,12 +2,15 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { onShortcut } from "./actions";
 import { App } from "./App";
-import { reopenAfterRefresh } from "./store";
+import { player } from "./player/player";
+import { getState, onChange, reopenAfterRefresh } from "./store";
 import "./styles.css";
 
 // Before drawing anything, so that not even the first key press is missed.
 window.addEventListener("keydown", onShortcut);
+onChange(() => player.setProject(getState().project, getState().folder));
 void reopenAfterRefresh();
+Object.assign(window, { myEditorPlayer: player }); // The automatic tests watch playback through this.
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

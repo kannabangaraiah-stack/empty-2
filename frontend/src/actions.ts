@@ -1,7 +1,8 @@
 import {
   BookOpen, Check, Download, FilePlus2, FolderOpen, Frame, Gauge, ImagePlus, Pencil, Play, Redo2, Save, Undo2, X, type LucideIcon,
 } from "lucide-react";
-import { cleanName, MAX_NAME } from "./project";
+import { player } from "./player/player";
+import { cleanName, MAX_NAME, totalFrames } from "./project";
 import {
   closeProject, createProject, edit, getState, nameIsTaken, openProject, redo, save, saveAsNew, say, set, settleConflict, undo,
   type State,
@@ -107,7 +108,10 @@ export const ACTIONS = define({
     label: "Import", tip: "Choose videos, photos or sounds from your laptop. Your originals are never changed.",
     icon: ImagePlus, shortcuts: ["Ctrl + I"], ...arrives("Round 1"),
   },
-  "playback.toggle": { label: "Play", tip: "Play or pause the preview.", icon: Play, shortcuts: ["Space"], ...arrives("Round 1") },
+  "playback.toggle": { label: "Play", tip: "Play or pause the preview.", icon: Play, shortcuts: ["Space"],
+    blocked: (s) => (totalFrames(s.project) ? null : "Add something to the timeline first."),
+    run: () => (player.playing ? player.pause() : player.play()),
+  },
   "view.quality": {
     label: "Quality: Full", tip: "Switch the preview between Full and Half. Half is smoother on a slower laptop.",
     icon: Gauge, ...arrives("Round 1"),

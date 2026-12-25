@@ -2,11 +2,13 @@ import {
   AudioLines, Captions, CircleAlert, CircleCheck, CircleDashed, Film, Image, LoaderCircle, Mic, MousePointerClick,
   Music, SlidersHorizontal, Sparkles, Type, type LucideIcon,
 } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { shortcutFor } from "./actions";
 import { api } from "./api";
 import { Dialogs } from "./Dialogs";
+import { player } from "./player/player";
+import { totalFrames } from "./project";
 import { useEditor, type State } from "./store";
 import { ToolButton } from "./ToolButton";
 import { useTooltip } from "./tooltip";
@@ -31,6 +33,8 @@ const TRACK_ICONS: Record<string, LucideIcon> = { captions: Captions, video: Fil
 export function App() {
   const state = useEditor();
   const { project, safeZone } = state;
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => { player.setCanvas(canvas.current); return () => player.setCanvas(null); }, []);
 
   useEffect(() => { document.title = project ? `${project.name} - my-editor` : "my-editor"; }, [project]);
 
@@ -56,7 +60,8 @@ export function App() {
         <h2 id="preview-title">Preview</h2>
         <div className="stage">
           <div className="phone">
-            <span className="phone-empty">Your video will show here</span>
+            <canvas ref={canvas} width={1080} height={1920} aria-label="Preview of your video" role="img" />
+            {!totalFrames(project) && <span className="phone-empty">Your video will show here</span>}
             {safeZone && <div className="safe"><span>Keep words and faces inside</span></div>}
           </div>
           {!project && <Welcome />}

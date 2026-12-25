@@ -12,22 +12,40 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .locations import is_absolute_anywhere
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 PROJECT_FILE = "project.json"
 BACKUP_FILE = "project.backup.json"
 DAMAGED_FILE = "project.damaged.json"
-SUBFOLDERS = ("exports", "cache")
+SUBFOLDERS = ("exports", "cache", "media")
 MAX_NAME = 80
 
 # When the format changes, add {old_version: function that returns the next version's data}.
 UPGRADES: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+
+
+def upgrade(from_version: int):
+    def register(step):
+        UPGRADES[from_version] = step
+        return step
+
+    return register
+
+
+@upgrade(1)
+def add_track_controls_and_markers(data: dict[str, Any]) -> dict[str, Any]:
+    """Round 0 projects had empty tracks without controls."""
+    tracks = [{**TRACK_CONTROLS, **track} for track in data.get("tracks", [])]
+    return {**data, "formatVersion": 2, "tracks": tracks, "markers": data.get("markers", [])}
+
+
+TRACK_CONTROLS = {"muted": False, "solo": False, "hidden": False, "locked": False, "volume": 1.0}
 
 Json = dict[str, Any]
 
@@ -56,8 +74,22 @@ class Canvas(_Part):
     frameRate: int = Field(30, gt=0, le=240)
 
 
+Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+Volume = Annotated[float, Field(ge=0, le=2)]
+Frames = Annotated[int, Field(ge=0, le=30 * 60 * 60 * 24)]
+
+
 class Media(_Part):
-    id: str
+    """A file the user brought in. The lengths are in project frames, counted while making the preview copy."""
+
+    id: Id
+    name: str
+    kind: Literal["video", "audio", "image"]
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
+    frames: Frames = 0
+    audioFrames: Frames = 0
+    alpha: bool = False
     path: str = Field(min_length=1)
     pathKind: Literal["relative", "absolute"]
 
@@ -68,32 +100,73 @@ class Media(_Part):
         return self
 
 
+class Clip(_Part):
+    """A piece of a file on a track. All positions are whole project frames, so nothing can drift."""
+
+    id: Id
+    mediaId: Id
+    start: Frames
+    length: int = Field(ge=1, le=30 * 60 * 60 * 24)
+    in_: Frames = Field(0, alias="in")  # Where in the file the clip begins.
+    volume: Volume = 1.0
+    muted: bool = False
+    fit: Literal["fit", "fill", "blur"] = "blur"
+    link: Id | None = None  # A video and its own sound share a link and move together.
+
+
 class Track(_Part):
-    id: str
+    id: Id
     kind: Literal["captions", "video", "voice", "audio"]
     name: str
-    clips: list[Json] = []
+    clips: list[Clip] = []
+    muted: bool = False
+    solo: bool = False
+    hidden: bool = False
+    locked: bool = False
+    volume: Volume = 1.0
+
+
+class Marker(_Part):
+    id: Id
+    frame: Frames
+    note: str = Field("", max_length=500)
 
 
 class Project(_Part):
     app: Literal["my-editor"] = "my-editor"
-    formatVersion: Literal[1] = FORMAT_VERSION
+    formatVersion: Literal[2] = FORMAT_VERSION
     id: str
     name: str = Field(min_length=1, max_length=MAX_NAME)
     createdAt: str
     savedAt: str
     revision: int = Field(ge=1)
     savedBy: str = ""  # The browser window that saved last. Lets it repeat a save whose reply got lost.
-    canvas: Canvas = Canvas()
+    canvas: Canvas = Field(default_factory=Canvas)
     media: list[Media] = []
     tracks: list[Track]
+    markers: list[Marker] = []
+
+    @model_validator(mode="after")
+    def clips_fit_together(self) -> "Project":
+        media = {m.id: m for m in self.media}
+        if len(media) != len(self.media):
+            raise ValueError("two media files share an id")
+        for track in self.tracks:
+            end = 0
+            for clip in sorted(track.clips, key=lambda c: c.start):
+                if clip.mediaId not in media:
+                    raise ValueError("a clip uses a file that is not in the project")
+                if clip.start < end:
+                    raise ValueError("two clips overlap on one track")
+                end = clip.start + clip.length
+        return self
 
 
 def default_tracks() -> list[Json]:
-    tracks = [{"id": "captions", "kind": "captions", "name": "Captions", "clips": []}]
+    tracks = [{"id": "captions", "kind": "captions", "name": "Captions", "clips": [], **TRACK_CONTROLS}]
     for kind in ("video", "voice", "audio"):
         for n in (1, 2, 3):
-            tracks.append({"id": f"{kind}-{n}", "kind": kind, "name": f"{kind.title()} {n}", "clips": []})
+            tracks.append({"id": f"{kind}-{n}", "kind": kind, "name": f"{kind.title()} {n}", "clips": [], **TRACK_CONTROLS})
     return tracks
 
 
@@ -130,7 +203,7 @@ def check_and_upgrade(data: Any) -> Json:
             raise ProjectError("This project's format is too old to open.", 422)
         data = upgrade(data)
     try:
-        return Project.model_validate(data).model_dump()
+        return Project.model_validate(data).model_dump(by_alias=True)
     except ValidationError as error:
         raise ProjectError("The project file is damaged or incomplete.", 422) from error
 
@@ -168,7 +241,7 @@ class ProjectStore:
         self.root = root
         self._lock = threading.Lock()
 
-    def _folder(self, folder: str) -> Path:
+    def path(self, folder: str) -> Path:
         """Only ever a real folder directly inside the projects folder."""
         path = self.root / folder
         if not folder or folder in (".", "..") or re.search(r"[/\\:\x00]", folder) or path.is_symlink():
@@ -195,7 +268,7 @@ class ProjectStore:
         found = []
         for path in self.root.iterdir():
             try:
-                self._folder(path.name)
+                self.path(path.name)
             except ProjectError:
                 continue
             try:
@@ -226,7 +299,7 @@ class ProjectStore:
         project = Project(
             id=str(uuid4()), name=name, createdAt=time_now, savedAt=time_now, revision=1,
             tracks=[Track(**track) for track in default_tracks()],
-        ).model_dump()
+        ).model_dump(by_alias=True)
         try:
             for sub in SUBFOLDERS:
                 (path / sub).mkdir()
@@ -238,7 +311,7 @@ class ProjectStore:
 
     def open(self, folder: str) -> Json:
         with self._lock:
-            path = self._folder(folder)
+            path = self.path(folder)
             for leftover in path.glob("project*.json.*.tmp"):  # Unfinished writes from a crash.
                 leftover.unlink(missing_ok=True)
             project, used_backup = self._load(path)
@@ -248,7 +321,7 @@ class ProjectStore:
         incoming = check_and_upgrade(incoming)
         clean_name(incoming["name"])
         with self._lock:
-            path = self._folder(folder)
+            path = self.path(folder)
             current, used_backup = self._load(path)
             if incoming["id"] != current["id"]:
                 raise ProjectError("The folder now holds a different project, so nothing was saved.", 409)

@@ -3,20 +3,26 @@
 import argparse
 import logging
 import mimetypes
+import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel
 
+from .computer import Settings, pick, show_in_folder
+from .jobs import Jobs, media_state
 from .locations import projects_folder
-from .projects import ProjectError, ProjectStore
+from .projects import ProjectError, ProjectStore, folder_name_for
 
 HOST = "127.0.0.1"  # This computer only. Never change this to 0.0.0.0.
 APP_FOLDER = Path(__file__).resolve().parent.parent
@@ -25,6 +31,12 @@ log = logging.getLogger("my-editor")
 # Some Windows computers label .js files as plain text, which makes browsers refuse to run them.
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
+
+
+PREVIEW_FILES = {
+    "video.ivf": "application/octet-stream", "video.json": "application/json", "audio.pcm": "application/octet-stream",
+    "peaks.bin": "application/octet-stream", "thumb.webp": "image/webp", "image.webp": "image/webp",
+}
 
 
 class NewProject(BaseModel):
@@ -37,6 +49,15 @@ class SaveProject(BaseModel):
     baseRevision: int
     window: str
     overwrite: bool = False
+
+
+class ImportFiles(BaseModel):
+    paths: list[str]
+
+
+class Pick(BaseModel):
+    what: Literal["files", "folder"]
+    title: str
 
 
 def refusal(request: Request) -> str | None:
@@ -57,7 +78,8 @@ def refusal(request: Request) -> str | None:
 def create_app(root: Path) -> FastAPI:
     # The automatic API pages are off: they would load files from the internet.
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    store = ProjectStore(root)
+    store, jobs, settings = ProjectStore(root), Jobs(), Settings(root)
+    app.state.jobs = jobs
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -109,6 +131,100 @@ def create_app(root: Path) -> FastAPI:
     @app.put("/api/projects/{folder}")
     def save_project(folder: str, body: SaveProject):
         return store.save(folder, body.project, body.baseRevision, body.window, body.overwrite)
+
+    # ---- Files: bringing them in, and their preview copies ----
+
+    @app.post("/api/pick")
+    def pick_files(body: Pick):
+        """Opens the computer's own file window. Only this way does the editor learn where an original is."""
+        return pick(body.what, body.title)
+
+    @app.post("/api/projects/{folder}/import")
+    def import_files(folder: str, body: ImportFiles):
+        path = store.path(folder)
+        return [jobs.import_file(folder, path, Path(p), Path(p).name) for p in body.paths]
+
+    @app.post("/api/projects/{folder}/upload")
+    async def receive_dropped_file(folder: str, name: str, request: Request):
+        """A browser never says where a dropped file came from, so the project keeps its own copy of it."""
+        media = store.path(folder) / "media"
+        media.mkdir(exist_ok=True)
+        plain = Path(name.replace("\\", "/")).name
+        stem, suffix = folder_name_for(Path(plain).stem), "".join(ch for ch in Path(plain).suffix if ch.isalnum() or ch == ".")
+        unfinished = media / f"{uuid4().hex}.part"
+        try:
+            with open(unfinished, "xb") as file:
+                async for piece in request.stream():
+                    await run_in_threadpool(file.write, piece)
+            for n in range(1, 10_000):
+                target = media / (f"{stem}{suffix}" if n == 1 else f"{stem} ({n}){suffix}")
+                if not target.exists():
+                    break
+            unfinished.rename(target)
+        except ClientDisconnect:
+            raise ProjectError("The file did not arrive completely.") from None
+        finally:
+            unfinished.unlink(missing_ok=True)
+        return jobs.import_file(folder, store.path(folder), target, plain)
+
+    @app.get("/api/projects/{folder}/media")
+    def list_media_state(folder: str):
+        return media_state(store.open(folder)["project"], store.path(folder))
+
+    @app.post("/api/projects/{folder}/media/{media_id}/prepare")
+    def remake_previews(folder: str, media_id: str, body: ImportFiles | None = None):
+        """Remakes lost preview copies. With a path, for an original that has moved."""
+        media = next((m for m in store.open(folder)["project"]["media"] if m["id"] == media_id), None)
+        if not media:
+            raise ProjectError("That file is not in this project.", 404)
+        path = Path(body.paths[0]) if body and body.paths else store.path(folder) / media["path"]
+        return jobs.import_file(folder, store.path(folder), path, path.name if body else media["name"], media_id)
+
+    @app.get("/api/projects/{folder}/preview/{media_id}/{name}")
+    def preview_file(folder: str, media_id: str, name: str):
+        if name not in PREVIEW_FILES or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", media_id):
+            raise ProjectError("There is no such preview copy.", 404)
+        file = store.path(folder) / "cache" / media_id / name
+        if not file.is_file():
+            raise ProjectError("The preview copy is missing.", 404)
+        return FileResponse(file, media_type=PREVIEW_FILES[name])
+
+    # ---- Background tasks ----
+
+    @app.get("/api/projects/{folder}/jobs")
+    def list_jobs(folder: str):
+        return jobs.list(folder)
+
+    @app.delete("/api/jobs/{job_id}")
+    def forget_job(job_id: str):
+        jobs.forget(job_id)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        jobs.cancel(job_id)
+
+    @app.post("/api/projects/{folder}/export")
+    def export_project(folder: str):
+        """Exports the project as it was last saved."""
+        project = store.open(folder)["project"]
+        chosen = settings.read()["exportFolder"]
+        target = Path(chosen) if chosen else store.path(folder) / "exports"
+        return jobs.export(folder, project, store.path(folder), target, folder_name_for(project["name"]))
+
+    @app.post("/api/jobs/{job_id}/show")
+    def show_export(job_id: str):
+        target = jobs.get(job_id).target
+        if not target:
+            raise ProjectError("The export is not finished.")
+        show_in_folder(target)
+
+    @app.get("/api/settings")
+    def read_settings():
+        return settings.read()
+
+    @app.put("/api/settings")
+    def write_settings(body: dict[str, Any]):
+        return settings.write(body)
 
     @app.get("/handbook")
     def handbook():
